@@ -81,10 +81,8 @@ use utoipa::ToSchema;
 
 use uuid::Uuid;
 
-use crate::SharedResult;
 use crate::events::EnvEvents;
 use crate::exec::ExecEvent;
-use crate::exec::ExecRunner;
 use crate::exec::WorkspaceFile;
 use crate::manifest::Manifest;
 use crate::orchestrator::EnvRecord;
@@ -815,19 +813,6 @@ async fn list_toolsets(
 ) -> Result<Json<Vec<ToolsetEntry>>, ApiError> {
     let (toolsets, _) = state.orchestrator.catalogs();
     Ok(Json(toolsets.entries().to_vec()))
-}
-
-/// The exec runner convenience used by tests: run a command, collect output.
-///
-/// # Errors
-///
-/// Returns an error when the command cannot start.
-pub async fn run_collected(
-    runner: &ExecRunner,
-    container: &str,
-    cmd: Vec<String>,
-) -> SharedResult<crate::exec::ExecOutcome> {
-    runner.run_collect(container, cmd).await
 }
 
 #[cfg(test)]
