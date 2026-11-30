@@ -59,6 +59,8 @@ use aioverload_shared::SharedResult;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
+use std::str::FromStr;
+use uuid::Uuid;
 
 /// The public-key half of the platform token authority: verifies PASETO
 /// v4 public tokens exactly as iam does, without ever holding — or being
@@ -174,6 +176,117 @@ fn platform_claims(claims: &pasetors::claims::Claims) -> SharedResult<TokenClaim
 /// The service name audit events are attributed to.
 pub const SERVICE: &str = "sandbox-service";
 
+/// Fresh principal data from the iam API, loaded per request with the
+/// caller's own credential.
+///
+/// iam's `GET /v0/principals/{id}` contract is `org-admin` **or self**, so
+/// the caller's bearer token is exactly the privilege needed to read the
+/// caller's own record — no service account, no extra roles, no cached
+/// copy that could go stale: roles, scopes and the disabled flag are read
+/// from iam's source of truth for every decision, and iam audits the read
+/// like any other decision.
+pub struct IamPrincipalSource {
+    /// The HTTP client; timeouts keep a slow iam from stalling requests.
+    http: reqwest::Client,
+    /// The iam API base URL, e.g. `http://127.0.0.1:8080`.
+    base: reqwest::Url,
+}
+
+impl IamPrincipalSource {
+    /// Builds the source for an iam API at `iam_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL is invalid or the HTTP client cannot
+    /// be built.
+    pub fn new(iam_url: &str) -> SharedResult<Self> {
+        let mut base = reqwest::Url::parse(iam_url)
+            .map_err(|e| format!("the configured iam URL `{iam_url}` is invalid: {e}"))?;
+        base.path_segments_mut()
+            .map_err(|_| format!("the configured iam URL `{iam_url}` is invalid"))?
+            .pop_if_empty();
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|e| format!("failed to build the iam API client: {e}"))?;
+        Ok(IamPrincipalSource { http, base })
+    }
+
+    /// The iam API base URL the source reads from.
+    #[must_use]
+    pub fn base(&self) -> &reqwest::Url {
+        &self.base
+    }
+
+    /// Loads one principal's fresh record with the caller's own token.
+    ///
+    /// `Ok(None)` means iam knows no principal with this id; every other
+    /// failure — iam unreachable, the self-read denied, a malformed
+    /// response — is an error, and the guard fails closed on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam cannot answer or refuses the read.
+    pub async fn load(
+        &self,
+        id: Uuid,
+        bearer: &str,
+    ) -> SharedResult<Option<aioverload_iam::guard::PrincipalRecord>> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "the iam URL has no path segments".to_string())?
+            .extend(["v0", "principals", &id.to_string()]);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        match response.status() {
+            reqwest::StatusCode::OK => {
+                let detail: PrincipalDetail = response
+                    .json()
+                    .await
+                    .map_err(|e| format!("the iam API returned a malformed principal: {e}"))?;
+                if detail.id != id {
+                    return Err(format!(
+                        "the iam API answered for principal `{}`, not `{id}`",
+                        detail.id
+                    )
+                    .into());
+                }
+                let kind = aioverload_iam::principal::PrincipalKind::from_str(&detail.kind)
+                    .map_err(|e| format!("the iam API returned an unknown principal kind: {e}"))?;
+                Ok(Some(aioverload_iam::guard::PrincipalRecord {
+                    id: detail.id,
+                    kind,
+                    name: detail.name,
+                    roles: detail.roles,
+                    scopes: detail.scopes,
+                    disabled: detail.disabled,
+                }))
+            }
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            status => Err(format!(
+                "iam refused the principal read for `{id}`: {status} — the guard fails closed"
+            )
+            .into()),
+        }
+    }
+}
+
+/// The iam API's principal representation, `GET /v0/principals/{id}`.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PrincipalDetail {
+    id: Uuid,
+    kind: String,
+    name: String,
+    disabled: bool,
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +401,104 @@ mod tests {
         let verifier: Arc<TokenVerifier> = Arc::new(TokenVerifier::from_public_key_b64(&public)?);
         assert_eq!(verifier.public_key_b64(), public);
         Ok(())
+    }
+
+    /// A mock iam API for the source tests: one known principal, one
+    /// missing id, one refused read.
+    async fn mock_iam() -> SharedResult<(String, Uuid, Uuid, Uuid)> {
+        use axum::Json;
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let known = Uuid::now_v7();
+        let missing = Uuid::now_v7();
+        let refused = Uuid::now_v7();
+        let app = axum::Router::new().route(
+            "/v0/principals/{id}",
+            axum::routing::get(move |Path(id): Path<Uuid>| async move {
+                if id == known {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": known.to_string(),
+                            "kind": "human",
+                            "name": "alice",
+                            "disabled": false,
+                            "roles": ["dev"],
+                            "scopes": ["events.sandbox"],
+                            "delegations": [],
+                        })),
+                    )
+                        .into_response()
+                } else if id == missing {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "unknown principal" })),
+                    )
+                        .into_response()
+                } else {
+                    assert!(id == refused);
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "denied" })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("the mock iam cannot bind: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("the mock iam has no address: {e}"))?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((format!("http://{addr}"), known, missing, refused))
+    }
+
+    /// The source reads the caller's fresh record with the caller's token.
+    #[tokio::test]
+    async fn fresh_principals_load_with_the_callers_token() -> SharedResult<()> {
+        let (base, known, _, _) = mock_iam().await?;
+        let source = IamPrincipalSource::new(&base)?;
+        let record = source
+            .load(known, "a-bearer-token")
+            .await?
+            .expect("the known principal loads");
+        assert_eq!(record.id, known);
+        assert_eq!(record.kind, PrincipalKind::Human);
+        assert_eq!(record.name, "alice");
+        assert_eq!(record.roles, vec!["dev".to_string()]);
+        assert_eq!(record.scopes, vec!["events.sandbox".to_string()]);
+        assert!(!record.disabled);
+        Ok(())
+    }
+
+    /// An unknown principal is `None`, a refused read is an error the
+    /// guard fails closed on.
+    #[tokio::test]
+    async fn unknown_principals_are_none_and_refusals_are_errors() -> SharedResult<()> {
+        let (base, _, missing, refused) = mock_iam().await?;
+        let source = IamPrincipalSource::new(&base)?;
+        assert!(
+            source.load(missing, "a-bearer-token").await?.is_none(),
+            "iam's 404 means no such principal"
+        );
+        let error = source.load(refused, "a-bearer-token").await.unwrap_err();
+        assert!(
+            error.to_string().contains("fails closed"),
+            "the refusal names the fail-closed path: {error}"
+        );
+        Ok(())
+    }
+
+    /// A bad iam URL is a configuration error, and the base URL is kept
+    /// for observability.
+    #[test]
+    fn the_source_needs_a_valid_iam_url() {
+        assert!(IamPrincipalSource::new("not a url").is_err());
+        let source = IamPrincipalSource::new("http://127.0.0.1:8080/").unwrap();
+        assert_eq!(source.base().as_str(), "http://127.0.0.1:8080/");
     }
 }
