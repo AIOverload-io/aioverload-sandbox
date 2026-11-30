@@ -21,52 +21,24 @@
 //! contract is a build-time mistake: [`crate::openapi::contracts`] fails, the
 //! daemon refuses to start, and the runtime guard denies the request.
 //!
-//! # The guard seam (temporary, deny by default)
+//! # The guard
 //!
-//! `aioverload-iam` is being built in parallel and is not available yet, so
-//! [`guard_middleware`] is the **temporary seam** that holds its place:
-//!
-//! - **Deny all by default.** Without the dev bypass every request except
-//!   the public infrastructure routes ([`PUBLIC_ROUTES`]: the OpenAPI
-//!   document and the health probe) is refused with `403` — even routes with
-//!   a declared contract. No authentication exists yet, so nothing is
-//!   allowed. This is the same deny-by-default contract the real guard
-//!   implements.
-//! - **Dev bypass, never default.** [`GuardSeam::with_dev_bypass`] (wired to
-//!   `--dev-bypass-guard` / the `guard.dev_bypass` config option) lets local
-//!   tests exercise the routes; the daemon logs it at `ERROR` level as
-//!   `UNSAFE` on startup, and the seam logs every bypassed request.
-//!
-//! ## How the integration round replaces the seam
-//!
-//! The seam exists so the IAM round is a *drop-in*: the middleware has the
-//! same shape as `aioverload_iam::guard::guard_middleware`
-//! (`axum::middleware::from_fn_with_state(state, middleware_fn)` over
-//! `Arc<Guard>`), and [`RouteContract`] serializes to exactly the wire
-//! format of `aioverload_iam::guard::RouteContract`. The round:
-//!
-//! 1. adds the `aioverload-iam` dependency and builds
-//!    `Arc<aioverload_iam::guard::Guard>` from the *same* contracts
-//!    ([`crate::openapi::contracts`] output parses into it unchanged);
-//! 2. swaps
-//!    `from_fn_with_state(seam, crate::http::guard_middleware)` for
-//!    `from_fn_with_state(guard, aioverload_iam::guard::guard_middleware)`;
-//! 3. deletes [`GuardSeam`], [`guard_middleware`], the bypass flag and this
-//!    section.
-//!
-//! Routes, contracts, the OpenAPI document and the client library stay
-//! untouched.
+//! Every request passes [`crate::guard::guard_middleware`] — the
+//! consumer-side wiring of the real iam guard, assembled from this
+//! service's own contracts ([`crate::openapi::contracts`], parsed into
+//! iam's types) and the committed Cedar baseline. Deny by default, audit
+//! everything, fail closed: see [`crate::guard`] for how a service that
+//! is not the iam server mounts the platform guard, and what that means
+//! for tokens, fresh roles and the audit trail.
 
 use std::sync::Arc;
 
 use aioverload_shared::tracing;
 use axum::Json;
 use axum::extract::Path;
-use axum::extract::Request;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::http::header;
-use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
 
@@ -89,270 +61,6 @@ use crate::orchestrator::EnvRecord;
 use crate::orchestrator::EnvSummary;
 use crate::orchestrator::Orchestrator;
 use crate::toolsets::ToolsetEntry;
-
-/// How a route may be accessed — the same wire values as the IAM guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Access {
-    /// Public: reachable before any authentication exists.
-    Public,
-    /// Signed-in: requires a valid bearer token and an allow from Cedar.
-    SignedIn,
-}
-
-/// Where the resource id of a route's contract comes from — the same wire
-/// format as the IAM guard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "from")]
-pub enum ResourceSelector {
-    /// A fixed id, e.g. `all` for collections or `new` for creations.
-    Literal {
-        /// The fixed resource id.
-        id: String,
-    },
-    /// A path parameter of the route template.
-    PathParam {
-        /// The parameter name in the path template.
-        name: String,
-    },
-    /// An optional query parameter; absent means the caller itself.
-    QueryParam {
-        /// The query parameter name.
-        name: String,
-    },
-    /// The authenticated caller's own principal id.
-    Caller,
-}
-
-/// The resource of a route's contract: its Cedar entity type and where its
-/// id comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceSpec {
-    /// The Cedar entity type id, e.g. `SandboxEnv`, `SandboxToolset` — a valid
-    /// Cedar identifier: entity type ids must not contain `/`.
-    pub kind: String,
-    /// Where the resource id comes from.
-    pub selector: ResourceSelector,
-}
-
-/// Who a route is for, as the policy generator turns it into Cedar
-/// conditions — the same wire format as the IAM guard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Who {
-    /// Roles that grant access; any of them suffices.
-    #[serde(default)]
-    pub roles: Vec<String>,
-    /// Whether the principal itself may act when it is the resource (the
-    /// resource id equals the caller's id).
-    #[serde(default)]
-    pub self_resource: bool,
-}
-
-/// The action/resource contract a route declares with its OpenAPI
-/// annotation: `action` (what), `resource` (on what), `access` and `who`
-/// (who, with whom). Wire-compatible with
-/// `aioverload_iam::guard::RouteContract` so the integration round swaps the
-/// seam for the real guard with no contract changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteContract {
-    /// The HTTP method, e.g. `GET` — filled from the OpenAPI operation when
-    /// parsed out of the document, so the extension itself omits it.
-    #[serde(default)]
-    pub method: String,
-    /// The path template in OpenAPI syntax, e.g. `/v0/envs/{id}` — filled
-    /// from the OpenAPI operation.
-    #[serde(default)]
-    pub path: String,
-    /// Stable operation id, e.g. `create_env` — filled from the OpenAPI
-    /// operation.
-    #[serde(default)]
-    pub operation_id: String,
-    /// The action id, e.g. `sandbox.envs.create`.
-    pub action: String,
-    /// The resource of the contract.
-    pub resource: ResourceSpec,
-    /// The access mode.
-    pub access: Access,
-    /// Who the route is for.
-    pub who: Who,
-}
-
-impl RouteContract {
-    /// The audit name of the route: `METHOD path`.
-    #[must_use]
-    pub fn route_name(&self) -> String {
-        format!("{} {}", self.method, self.path)
-    }
-}
-
-/// The public infrastructure routes reachable without a contract — the same
-/// concept as the IAM guard's public list: the OpenAPI document and the
-/// health probe. Everything else denies.
-pub const PUBLIC_ROUTES: &[(&str, &str)] = &[("GET", "/openapi.json"), ("GET", "/healthz")];
-
-/// The temporary guard seam: deny-all until the IAM round replaces it.
-///
-/// See the module documentation for the exact replacement recipe.
-#[derive(Debug, Clone)]
-pub struct GuardSeam {
-    /// The declared route contracts — kept so the deny-all message can name
-    /// the action it refuses, and as proof the seam resolves exactly what
-    /// the real guard will.
-    pub contracts: Arc<[RouteContract]>,
-    /// The dev bypass: never default, loudly logged as UNSAFE.
-    bypass: bool,
-}
-
-impl GuardSeam {
-    /// The deny-all seam for production (until IAM lands): everything
-    /// refuses.
-    #[must_use]
-    pub fn deny_all(contracts: Arc<[RouteContract]>) -> Self {
-        GuardSeam {
-            contracts,
-            bypass: false,
-        }
-    }
-
-    /// The seam with the dev bypass active — for local tests only, loudly
-    /// logged as UNSAFE, never the default.
-    #[must_use]
-    pub fn with_dev_bypass(contracts: Arc<[RouteContract]>) -> Self {
-        GuardSeam {
-            contracts,
-            bypass: true,
-        }
-    }
-
-    /// Whether the dev bypass is active.
-    #[must_use]
-    pub fn bypassed(&self) -> bool {
-        self.bypass
-    }
-
-    /// Resolves `(method, path)` to the declared contract, with the concrete
-    /// path parameters — the same matching the IAM guard performs.
-    #[must_use]
-    pub fn resolve(
-        &self,
-        method: &str,
-        path: &str,
-    ) -> Option<(&RouteContract, std::collections::BTreeMap<String, String>)> {
-        for contract in self.contracts.iter() {
-            if !contract.method.eq_ignore_ascii_case(method) {
-                continue;
-            }
-            if let Some(params) = match_template(&contract.path, path) {
-                return Some((contract, params));
-            }
-        }
-        None
-    }
-}
-
-/// Matches a concrete path against an OpenAPI-style template, collecting the
-/// `{param}` segments; `None` on any mismatch.
-fn match_template(
-    template: &str,
-    path: &str,
-) -> Option<std::collections::BTreeMap<String, String>> {
-    let mut params = std::collections::BTreeMap::new();
-    let mut template_segments = template.trim_matches('/').split('/');
-    let mut path_segments = path.trim_matches('/').split('/');
-    loop {
-        match (template_segments.next(), path_segments.next()) {
-            (None, None) => return Some(params),
-            (Some(template_segment), Some(path_segment)) => {
-                if let Some(name) = template_segment
-                    .strip_prefix('{')
-                    .and_then(|segment| segment.strip_suffix('}'))
-                {
-                    if path_segment.is_empty() {
-                        return None;
-                    }
-                    params.insert(name.to_string(), path_segment.to_string());
-                } else if template_segment != path_segment {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-}
-
-/// The temporary guard middleware: deny-all until the IAM round lands.
-///
-/// Wire it exactly like the real guard:
-///
-/// ```no_run
-/// # use std::sync::Arc;
-/// # use aioverload_sandbox::http::{GuardSeam, guard_middleware, RouteContract};
-/// # async fn demo(contracts: Arc<[RouteContract]>) -> axum::Router {
-/// let seam = GuardSeam::deny_all(contracts);
-/// let router = axum::Router::new()
-///     // ...routes...
-///     .layer(axum::middleware::from_fn_with_state(Arc::new(seam), guard_middleware));
-/// # router
-/// # }
-/// ```
-pub async fn guard_middleware(
-    State(seam): State<Arc<GuardSeam>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-
-    if PUBLIC_ROUTES.iter().any(|(public_method, public_path)| {
-        public_method.eq_ignore_ascii_case(&method) && *public_path == path
-    }) {
-        return next.run(request).await;
-    }
-
-    let Some((contract, _)) = seam.resolve(&method, &path) else {
-        tracing::warn!(
-            method = %method,
-            path = %path,
-            "denied: no action/resource contract is declared for the route (undeclared routes are denied)"
-        );
-        return denied(
-            StatusCode::FORBIDDEN,
-            format!(
-                "no action/resource contract is declared for {method} {path}; undeclared routes are denied"
-            ),
-        );
-    };
-
-    if seam.bypassed() {
-        tracing::warn!(
-            method = %method,
-            path = %path,
-            action = %contract.action,
-            "UNSAFE: request allowed by the guard dev bypass — never enable it in production"
-        );
-        return next.run(request).await;
-    }
-
-    tracing::warn!(
-        method = %method,
-        path = %path,
-        action = %contract.action,
-        "denied by the temporary deny-all guard seam: the IAM guard is not wired yet (see README)"
-    );
-    denied(
-        StatusCode::FORBIDDEN,
-        format!(
-            "the action `{}` on {} is denied: the IAM guard is not wired yet, so the temporary guard seam refuses everything",
-            contract.action,
-            contract.route_name()
-        ),
-    )
-}
-
-/// One `403` with the shared error body.
-fn denied(status: StatusCode, reason: String) -> Response {
-    (status, Json(ErrorDto { error: reason })).into_response()
-}
 
 /// The shared API error body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -420,8 +128,19 @@ impl AppState {
 }
 
 /// The full API router: the seven guarded routes plus the public
-/// infrastructure routes, behind the guard seam.
-pub fn router(state: Arc<AppState>, guard: Arc<GuardSeam>) -> Router {
+/// infrastructure routes, behind the real guard.
+pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> Router {
+    router_with_extra(state, guard, Router::new())
+}
+
+/// [`router`] with extra routes grafted in *before* the guard layer — the
+/// test seam proving that an undeclared route is denied no matter where it
+/// was mounted. Handlers of the extra router take the same state.
+pub fn router_with_extra(
+    state: Arc<AppState>,
+    guard: Arc<crate::guard::GuardState>,
+    extra: Router<Arc<AppState>>,
+) -> Router {
     Router::new()
         .route("/v0/envs", post(create_env).get(list_envs))
         .route("/v0/envs/{id}", get(read_env).delete(destroy_env))
@@ -430,10 +149,11 @@ pub fn router(state: Arc<AppState>, guard: Arc<GuardSeam>) -> Router {
         .route("/v0/toolsets", get(list_toolsets))
         .route("/openapi.json", get(crate::openapi::serve))
         .route("/healthz", get(healthz))
+        .merge(extra)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             guard,
-            guard_middleware,
+            crate::guard::guard_middleware,
         ))
 }
 
@@ -818,96 +538,6 @@ async fn list_toolsets(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn contracts() -> Arc<[RouteContract]> {
-        crate::openapi::contracts().unwrap().into()
-    }
-
-    #[test]
-    fn the_seam_resolves_every_declared_route() {
-        let seam = GuardSeam::deny_all(contracts());
-        for (method, path, action) in [
-            ("POST", "/v0/envs", "sandbox.envs.create"),
-            ("GET", "/v0/envs", "sandbox.envs.list"),
-            (
-                "GET",
-                "/v0/envs/00000000-0000-7000-8000-000000000000",
-                "sandbox.envs.read",
-            ),
-            (
-                "POST",
-                "/v0/envs/00000000-0000-7000-8000-000000000000/exec",
-                "sandbox.envs.exec",
-            ),
-            (
-                "POST",
-                "/v0/envs/00000000-0000-7000-8000-000000000000/files",
-                "sandbox.envs.files",
-            ),
-            (
-                "DELETE",
-                "/v0/envs/00000000-0000-7000-8000-000000000000",
-                "sandbox.envs.destroy",
-            ),
-            ("GET", "/v0/toolsets", "sandbox.toolsets.list"),
-        ] {
-            let (contract, params) = seam
-                .resolve(method, path)
-                .unwrap_or_else(|| panic!("the seam must resolve {method} {path}"));
-            assert_eq!(contract.action, action, "{method} {path}");
-            if contract.path.contains("{id}") {
-                assert_eq!(
-                    params.get("id").map(String::as_str),
-                    Some("00000000-0000-7000-8000-000000000000")
-                );
-            }
-        }
-        assert!(seam.resolve("PUT", "/v0/envs").is_none());
-        assert!(seam.resolve("GET", "/nowhere").is_none());
-    }
-
-    #[test]
-    fn the_seam_is_deny_all_by_default_and_bypassed_only_explicitly() {
-        let seam = GuardSeam::deny_all(contracts());
-        assert!(!seam.bypassed(), "the default is deny-all");
-        let bypassed = GuardSeam::with_dev_bypass(contracts());
-        assert!(bypassed.bypassed());
-    }
-
-    #[test]
-    fn templates_match_paths_and_collect_params() {
-        let mut params = match_template("/v0/envs/{id}/exec", "/v0/envs/abc-123/exec").unwrap();
-        assert_eq!(params.remove("id").as_deref(), Some("abc-123"));
-        assert!(match_template("/v0/envs/{id}", "/v0/envs").is_none());
-        assert!(match_template("/v0/envs", "/v0/envs/extra").is_none());
-        assert!(match_template("/v0/envs/{id}", "/v0/envs/").is_none());
-    }
-
-    #[test]
-    fn the_contract_wire_format_matches_the_iam_guard() {
-        let raw = r#"{
-            "method": "POST",
-            "path": "/v0/envs",
-            "operation_id": "create_env",
-            "action": "sandbox.envs.create",
-            "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "new"}},
-            "access": "signed_in",
-            "who": {"roles": [], "self_resource": false}
-        }"#;
-        let contract: RouteContract = serde_json::from_str(raw).unwrap();
-        assert_eq!(contract.action, "sandbox.envs.create");
-        assert_eq!(contract.access, Access::SignedIn);
-        assert_eq!(
-            contract.resource.selector,
-            ResourceSelector::Literal {
-                id: "new".to_string()
-            }
-        );
-        assert_eq!(
-            serde_json::to_value(&contract).unwrap(),
-            serde_json::from_str::<serde_json::Value>(raw).unwrap()
-        );
-    }
 
     #[test]
     fn api_errors_map_not_found_by_message() {

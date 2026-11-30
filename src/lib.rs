@@ -19,11 +19,11 @@
 //!
 //! # Quickstart
 //!
-//! Start the daemon (it refuses everything until the IAM integration round
-//! wires the real guard; `--dev-bypass-guard` exists for local tests):
+//! Start the daemon (every route requires a platform token from the iam
+//! service; see the [`guard`] module for the wiring):
 //!
 //! ```text
-//! aioverload-sandbox --dev-bypass-guard
+//! aioverload-sandbox --config sandbox.toml
 //! ```
 //!
 //! Drive it through the client library — the surface the launcher, harness
@@ -33,7 +33,8 @@
 //! # use aioverload_sandbox::{SandboxClient, SharedResult};
 //! # use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
 //! # async fn demo() -> SharedResult<()> {
-//! let client = SandboxClient::new("http://127.0.0.1:8900")?;
+//! // the token comes from the iam service's token exchange
+//! let client = SandboxClient::with_bearer_token("http://127.0.0.1:8900", "v4.public...")?;
 //!
 //! let record = client.create_env(&Manifest {
 //!     name: "demo".into(),
@@ -106,12 +107,36 @@ impl SandboxClient {
     ///
     /// Returns an error when the URL is invalid.
     pub fn new(base_url: &str) -> SharedResult<Self> {
+        Self::with_headers(base_url, reqwest::Client::builder())
+    }
+
+    /// A client that presents the platform bearer token on every call —
+    /// the form the launcher, harness and bridge use, since every route
+    /// but the public infrastructure ones requires one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL is invalid or the token cannot travel
+    /// in an `Authorization` header.
+    pub fn with_bearer_token(base_url: &str, token: &str) -> SharedResult<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|e| format!("the bearer token cannot travel in a header: {e}"))?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        Self::with_headers(
+            base_url,
+            reqwest::Client::builder().default_headers(headers),
+        )
+    }
+
+    /// Builds the client from a URL and a configured HTTP builder.
+    fn with_headers(base_url: &str, builder: reqwest::ClientBuilder) -> SharedResult<Self> {
         let mut base = reqwest::Url::parse(base_url)
             .map_err(|e| format!("invalid sandbox daemon URL `{base_url}`: {e}"))?;
         base.path_segments_mut()
             .map_err(|_| format!("invalid sandbox daemon URL `{base_url}`"))?
             .pop_if_empty();
-        let http = reqwest::Client::builder()
+        let http = builder
             .build()
             .map_err(|e| format!("failed to build the HTTP client: {e}"))?;
         Ok(SandboxClient { base, http })
@@ -374,7 +399,7 @@ pub mod config {
         /// Garbage collection of abandoned environments.
         #[serde(default)]
         pub gc: GcConfig,
-        /// The guard seam settings.
+        /// The guard settings: the iam API and the token public key.
         #[serde(default)]
         pub guard: GuardConfig,
         /// Catalog entries layered on top of the built-ins (merged by id).
@@ -438,15 +463,20 @@ pub mod config {
         }
     }
 
-    /// The guard seam configuration.
+    /// The guard configuration: the platform identity this service
+    /// verifies tokens and reads fresh principals against.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     pub struct GuardConfig {
-        /// **UNSAFE, never the default**: the dev bypass that lets local
-        /// tests exercise the routes while the IAM guard does not exist
-        /// yet. The daemon logs it loudly at startup.
+        /// The iam API base URL, e.g. `http://127.0.0.1:8080` — fresh
+        /// principal data is read from it with the caller's own token.
         #[serde(default)]
-        pub dev_bypass: bool,
+        pub iam_url: String,
+        /// The platform's token verification key: iam's
+        /// `token.signing_public_key` (base64). The signing secret never
+        /// leaves iam; this service verifies with the public half only.
+        #[serde(default)]
+        pub token_public_key: String,
     }
 
     /// Catalog entries layered on top of the built-ins.
@@ -479,6 +509,34 @@ pub mod config {
                 env_prefix: "SANDBOX_",
                 overrides,
             })
+        }
+
+        /// Validates the assembled configuration: the guard is not
+        /// optional, so its inputs are not either.
+        ///
+        /// # Errors
+        ///
+        /// Returns one clear error naming the missing piece: the event
+        /// bus (the audit trail), the iam URL, or the token public key.
+        pub fn validate(&self) -> SharedResult<()> {
+            if self.events.nats_url.is_none() {
+                return Err(
+                    "events.nats_url is required: the guard's audit trail travels on the event bus, and an allow that cannot be audited is withdrawn"
+                        .into(),
+                );
+            }
+            if self.guard.iam_url.trim().is_empty() {
+                return Err(
+                    "guard.iam_url is required: fresh principals are read from the iam API".into(),
+                );
+            }
+            if self.guard.token_public_key.trim().is_empty() {
+                return Err(
+                    "guard.token_public_key is required: tokens are verified against iam's public key"
+                        .into(),
+                );
+            }
+            Ok(())
         }
     }
 }

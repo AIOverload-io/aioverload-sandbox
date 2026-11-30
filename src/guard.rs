@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(policies.len(), 7, "one baseline policy per route");
 
         // the ids are the route actions, and every policy parses
-        let contracts = crate::openapi::iam_contracts()?;
+        let contracts = crate::openapi::contracts()?;
         let actions: std::collections::BTreeSet<&str> = contracts
             .iter()
             .map(|contract| contract.action.as_str())
@@ -1046,7 +1046,7 @@ mod tests {
     /// regenerates.
     #[test]
     fn the_committed_cedar_baseline_matches_the_policy_generator() -> SharedResult<()> {
-        let contracts = crate::openapi::iam_contracts()?;
+        let contracts = crate::openapi::contracts()?;
         let generated = aioverload_iam_server::policy_gen::generate(&contracts)?;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         if std::env::var("UPDATE_CONTRACTS").is_ok() {
@@ -1195,7 +1195,7 @@ mod tests {
         let authority = TokenAuthority::generate()?;
         let (_, public) = authority.to_config();
         let state = Arc::new(GuardState::new(
-            crate::openapi::iam_contracts()?,
+            crate::openapi::contracts()?,
             TokenVerifier::from_public_key_b64(&public)?,
             IamPrincipalSource::new(iam_base)?,
             authorizer,

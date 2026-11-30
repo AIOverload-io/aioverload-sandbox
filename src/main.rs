@@ -12,9 +12,9 @@
 //! 4. the OpenAPI contract check runs — the daemon refuses to serve when any
 //!    route misses its action/resource contract;
 //! 5. the lifecycle events connect to NATS when configured;
-//! 6. the guard seam arms: deny-all unless the (loud, UNSAFE, never default)
-//!    dev bypass is set — until the IAM integration round replaces it with
-//!    the real guard;
+//! 6. the platform guard arms: tokens verify against iam's public key,
+//!    fresh principals are read from the iam API with the caller's own
+//!    token, and Cedar decides against the committed baseline;
 //! 7. the label-based garbage collector starts; the API serves with graceful
 //!    shutdown on Ctrl-C.
 
@@ -28,26 +28,20 @@ use clap::Parser;
 
 use aioverload_sandbox::config::SandboxConfig;
 use aioverload_sandbox::events::EnvEvents;
+use aioverload_sandbox::guard;
 use aioverload_sandbox::http::AppState;
-use aioverload_sandbox::http::GuardSeam;
 use aioverload_sandbox::openapi;
 use aioverload_sandbox::orchestrator::Orchestrator;
 use aioverload_sandbox::services::ServiceCatalog;
 use aioverload_sandbox::toolsets::ToolsetCatalog;
 
-/// The daemon's command line: the shared flags plus the guard dev bypass.
+/// The daemon's command line: the shared flags.
 #[derive(Debug, Parser)]
 struct Args {
     /// All the shared flags: `--config`, `--log-level`, `--log-format`,
     /// `--otlp-endpoint`, `--set`.
     #[command(flatten)]
     common: CommonArgs,
-
-    /// **UNSAFE**: bypass the guard seam so local tests can exercise the
-    /// routes; logged loudly as UNSAFE, never the default. Removed with the
-    /// seam in the IAM integration round.
-    #[arg(long)]
-    dev_bypass_guard: bool,
 }
 
 /// The service name traces and events carry.
@@ -74,10 +68,8 @@ async fn main() {
 
 /// Everything after telemetry init, in startup order.
 async fn run(args: Args) -> SharedResult<()> {
-    let mut config = SandboxConfig::load(args.common.config.as_deref(), &args.common.set)?;
-    if args.dev_bypass_guard {
-        config.guard.dev_bypass = true;
-    }
+    let config = SandboxConfig::load(args.common.config.as_deref(), &args.common.set)?;
+    config.validate()?;
 
     let toolsets = ToolsetCatalog::with_extras(config.catalogs.toolsets.clone())?;
     let services = ServiceCatalog::with_extras(config.catalogs.services.clone())?;
@@ -96,31 +88,44 @@ async fn run(args: Args) -> SharedResult<()> {
         "connected to the container engine"
     );
 
-    let events = match &config.events.nats_url {
-        Some(url) => match aioverload_events::EventBus::connect(
-            aioverload_events::BusOptions::new(url.as_str()).with_name(SERVICE),
-        )
-        .await
-        {
-            Ok(bus) => EnvEvents::connected(bus),
-            Err(e) => return Err(format!("failed to connect to NATS at {url}: {e}").into()),
-        },
-        None => EnvEvents::disabled(),
-    };
+    // The event bus is mandatory now: lifecycle events and the guard's
+    // audit trail both travel on it, and iam's subscriber persists this
+    // service's audit events into the platform's queryable trail.
+    let nats_url = config.events.nats_url.clone().ok_or(
+        "the guard requires the event bus (events.nats_url): the audit trail is not optional",
+    )?;
+    let bus = aioverload_events::EventBus::connect(
+        aioverload_events::BusOptions::new(nats_url.as_str()).with_name(SERVICE),
+    )
+    .await
+    .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
+    let events = EnvEvents::connected(bus.clone());
 
-    let contracts: Arc<_> = openapi::contracts()?.into();
-    let guard = if config.guard.dev_bypass {
-        tracing::error!(
-            "UNSAFE: the guard dev bypass is active — every request is allowed; never enable this in production"
-        );
-        GuardSeam::with_dev_bypass(contracts)
-    } else {
-        tracing::warn!(
-            "the IAM guard is not wired yet: the temporary guard seam denies all API routes \
-             (only /openapi.json and /healthz answer) — see the README for the integration round"
-        );
-        GuardSeam::deny_all(contracts)
-    };
+    // The real guard: this service's contracts in iam's types, the
+    // committed Cedar baseline, the platform's public token key, and
+    // fresh principals read from iam with the caller's own token.
+    let (schema, policies) = guard::committed_cedar()?;
+    let store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
+        aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
+    );
+    let verifier = guard::TokenVerifier::from_public_key_b64(&config.guard.token_public_key)?;
+    let principals = guard::IamPrincipalSource::new(&config.guard.iam_url)?;
+    tracing::info!(
+        iam = %config.guard.iam_url,
+        token_public_key = verifier.public_key_b64(),
+        "the platform guard is armed"
+    );
+    let guard_state = Arc::new(guard::GuardState::new(
+        openapi::contracts()?,
+        verifier,
+        principals,
+        authorizer,
+        audit,
+        guard::public_routes(),
+    ));
 
     if config.gc.interval_secs > 0 {
         let gc_orchestrator = orchestrator.clone();
@@ -149,7 +154,7 @@ async fn run(args: Args) -> SharedResult<()> {
     }
 
     let state = Arc::new(AppState::new(orchestrator, events));
-    let router = aioverload_sandbox::http::router(state, Arc::new(guard));
+    let router = aioverload_sandbox::http::router(state, guard_state);
 
     let listener = tokio::net::TcpListener::bind(&config.http.bind)
         .await

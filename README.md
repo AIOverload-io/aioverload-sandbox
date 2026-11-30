@@ -10,11 +10,14 @@ Everything an environment is arrives as data. The daemon turns a manifest into i
 use aioverload_sandbox::{SandboxClient, SharedResult};
 use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
 
+// a platform bearer token, exchanged with the iam service
+const TOKEN: &str = "...";
+
 #[tokio::main]
 async fn main() -> SharedResult<()> {
-    // the daemon refuses every API route until the IAM integration round
-    // wires the real guard; --dev-bypass-guard exists for local tests
-    let client = SandboxClient::new("http://127.0.0.1:8900")?;
+    // every route requires a platform token; the quickstart hardcodes
+    // one — real callers exchange credentials with the iam service
+    let client = SandboxClient::with_bearer_token("http://127.0.0.1:8900", TOKEN)?;
 
     let record = client.create_env(&Manifest {
         name: "demo".into(),
@@ -92,21 +95,26 @@ The manifest accepts `network.allowed_hosts` (DNS names, validated), but the orc
 
 Docker initializes named volumes as root-owned and no Docker API sets volume ownership — a non-root toolset user could never write to the shared workspace. Before the environment's containers start, the orchestrator runs one transient bootstrap: a pinned busybox, on **no network**, read-only rootfs, all capabilities dropped except `CHOWN`, which makes the workspace writable by the toolset user and is removed immediately after. It is the one deliberate exception inside the orchestrator — no environment container runs as root. (Two engine quirks are baked into how this works: the working directory of a container must never be the workspace mountpoint — the engine would re-create it *through* the volume and reset its ownership — and container starts must be polled by terminal status, not by `running`.)
 
-## The guard seam (temporary, deny by default)
+## The guard (the real iam wiring)
 
-`aioverload-iam` is being built in parallel and is not consumable yet, so the HTTP layer carries a **temporary, documented seam** in place of the real IAM guard:
+Every API request passes the platform guard: PASETO v4 tokens verified against iam's public key, fresh principal data read from the iam API per request, and the Cedar decision evaluated against the baseline policies generated from this service's own route contracts. Deny by default, audit everything, fail closed — an allow that cannot be audited is withdrawn, an undeclared route is refused before any handler logic runs, and every allow and deny lands on the audit bus, where iam's subscriber persists it into the platform's queryable trail (`GET /v0/audit` on the iam service).
 
-- **Deny-all by default.** Without the dev bypass, every request except the public infrastructure routes (`GET /openapi.json`, `GET /healthz`) is refused with `403` — even routes with a declared contract. No authentication exists yet, so nothing is allowed. A route without a declared contract is also denied, at runtime and at startup.
-- **Dev bypass, never default.** `--dev-bypass-guard` (or `guard.dev_bypass = true` in config) lets local tests exercise the routes; the daemon logs it at `ERROR` level as `UNSAFE` on startup and the seam logs every bypassed request.
-- **Every route declares its action/resource contract** — the `x-aioverload-contract` OpenAPI extension, the exact wire format the IAM policy generator and guard consume (see the committed baseline `contracts/openapi.json`). `openapi::contracts()` fails when any operation misses its contract, and the daemon refuses to start.
+**The wiring choice** (documented, deliberate): iam's `Guard::new` takes a concrete `Arc<TokenAuthority>`, constructible only from a *matching signing pair* — there is no public-key-only construction. A service verifying iam-issued tokens through that type would have to hold iam's **signing secret**, which can mint a token for any principal: a bypass of iam's whole issuance ceremony (argon2id keys, exchange rate limits, delegation minting, audited issuance). The secret never leaves iam. The sandbox therefore composes the guard consumer-side (`src/guard.rs`), from iam's own pieces plus the two iam's API surface does not provide to a foreign service:
 
-**The integration round replaces the seam with no other changes:** add the `aioverload-iam` dependency, build `Arc<aioverload_iam::guard::Guard>` from the same contracts (wire-compatible), swap `from_fn_with_state(seam, sandbox::http::guard_middleware)` for `from_fn_with_state(guard, aioverload_iam::guard::guard_middleware)`, and delete the seam module and the bypass flag. Routes, contracts, the OpenAPI document, and the client library stay untouched.
+- **Token verification with the public key only** — `guard.token_public_key` (iam's `token.signing_public_key`, base64) feeds `TokenVerifier`: the same PASETO v4 public verification, the same claims parsed into iam's own `TokenClaims` type. Unit tests prove tokens issued by iam's `TokenAuthority` verify with the public half alone.
+- **Fresh principals with the caller's own token** — iam's `GET /v0/principals/{id}` is `org-admin` **or self**, so the caller's bearer token is exactly the privilege needed to read the caller's fresh record: roles, scopes and the disabled flag are read from iam's source of truth for every decision, and iam audits the read. No service account, no cache.
+
+Everything else is iam's: the route registry (iam's `RouteRegistry` over this service's contracts parsed into iam's `RouteContract` type — the committed `contracts/openapi.json` and iam's committed contract are cross-checked by tests, so wire-format drift in either repo fails here), the Cedar decision (iam's `Authorizer` over the committed baseline `contracts/cedar/`, generated by iam's own policy generator from the same contracts — drift-tested the same way), the audit sink (iam's `AuditPublisher` on the event bus), and the principal enrichment that handlers receive through the request extensions.
+
+One interim fail-closed rule: **delegated agent tokens are denied.** iam exposes no delegation-read route, so a foreign service cannot verify a delegation's revocation or expiry the way iam's own guard does through its store; a chain that cannot be verified is denied, never guessed at. The delegation round lifts this together with the ownership-attribute provider.
+
+Because the audit trail travels on the event bus and an unauditable allow is withdrawn, **`events.nats_url` is now required** — the daemon refuses to start without it. The guard's own configuration: `guard.iam_url` and `guard.token_public_key`, both mandatory, validated at startup with clear errors.
 
 ## The API (v0, unstable)
 
 | Method | Path | Operation | Action | Who |
 |---|---|---|---|---|
-| `POST` | `/v0/envs` | `create_env` | `sandbox.envs.create` | any principal (own resource) |
+| `POST` | `/v0/envs` | `create_env` | `sandbox.envs.create` | any authenticated principal |
 | `GET` | `/v0/envs` | `list_envs` | `sandbox.envs.list` | org-admins |
 | `GET` | `/v0/envs/{id}` | `read_env` | `sandbox.envs.read` | owner or admin* |
 | `POST` | `/v0/envs/{id}/exec` | `exec_env` | `sandbox.envs.exec` | owner or admin* |
@@ -120,7 +128,7 @@ Exec streams NDJSON: one event per line, `{"type":"stdout","text":...}` / `{"typ
 
 ## Lifecycle events
 
-`env.created`, `env.ready` and `env.destroyed` publish on the event backbone (`aioverload-events`) on the canonical versioned subjects `sandbox.v0.env.*`, with the shared envelope. Publishing is best effort by design: a NATS hiccup logs a warning and never fails the environment operation. The daemon runs without NATS when no `events.nats_url` is configured. The integration test runs a real NATS (started through bollard — the sandbox's own container path) and asserts all three events arrive.
+`env.created`, `env.ready` and `env.destroyed` publish on the event backbone (`aioverload-events`) on the canonical versioned subjects `sandbox.v0.env.*`, with the shared envelope. Publishing is best effort by design: a NATS hiccup logs a warning and never fails the environment operation. The bus itself is mandatory — the guard audits on it — so the daemon refuses to start without `events.nats_url`. The integration test runs a real NATS (started through bollard — the sandbox's own container path) and asserts all three events arrive.
 
 ## Telemetry
 

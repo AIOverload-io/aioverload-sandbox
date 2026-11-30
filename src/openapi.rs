@@ -8,10 +8,10 @@
 //!
 //! The document is the single source of truth for three consumers:
 //!
-//! - the **guard seam** (today) and the **IAM guard** (integration round),
-//!   whose registry resolves `(method, path)` to the contract —
-//!   [`contracts`] fails when any operation misses its contract, which is
-//!   why the daemon refuses to start without one;
+//! - the **guard** ([`crate::guard`]), whose registry resolves
+//!   `(method, path)` to the contract — [`contracts`] fails when any
+//!   operation misses its contract, which is why the daemon refuses to
+//!   start without one;
 //! - the **policy generator**, which turns the contracts into the Cedar
 //!   schema and baseline policies;
 //! - external **tooling**, which reads the same public document.
@@ -126,20 +126,7 @@ pub async fn serve() -> axum::response::Response {
 /// Returns an error when the document has no paths, an operation misses its
 /// contract extension, a contract is malformed, or an operation carries no
 /// operation id.
-pub fn contracts() -> SharedResult<Vec<http::RouteContract>> {
-    parse_contracts()
-}
-
-/// The same route contracts in the iam guard's own type: the wire format
-/// is shared, so iam's serde definition parses this service's document
-/// directly — the type the policy generator and the guard consume.
-///
-/// # Errors
-///
-/// Returns an error when any operation misses its contract or the
-/// extension is malformed (the same failures as [`contracts`], seen
-/// through iam's type).
-pub fn iam_contracts() -> SharedResult<Vec<aioverload_iam::guard::RouteContract>> {
+pub fn contracts() -> SharedResult<Vec<aioverload_iam::guard::RouteContract>> {
     parse_contracts()
 }
 
@@ -278,7 +265,7 @@ mod tests {
             assert!(!contract.action.is_empty(), "{:?}", contract.route_name());
             assert!(!contract.resource.kind.is_empty());
             assert!(!contract.operation_id.is_empty());
-            assert_eq!(contract.access, http::Access::SignedIn);
+            assert_eq!(contract.access, aioverload_iam::guard::Access::SignedIn);
         }
         check()?;
         Ok(())
@@ -295,14 +282,14 @@ mod tests {
         };
         assert_eq!(
             find("sandbox.envs.read").resource.selector,
-            http::ResourceSelector::PathParam {
+            aioverload_iam::guard::ResourceSelector::PathParam {
                 name: "id".to_string()
             }
         );
         assert_eq!(find("sandbox.envs.read").resource.kind, "SandboxEnv");
         assert_eq!(
             find("sandbox.envs.list").resource.selector,
-            http::ResourceSelector::Literal {
+            aioverload_iam::guard::ResourceSelector::Literal {
                 id: "all".to_string()
             }
         );
