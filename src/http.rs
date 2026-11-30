@@ -15,7 +15,8 @@
 //!
 //! # The action/resource contract
 //!
-//! Every route carries its [`RouteContract`] as the `x-aioverload-contract`
+//! Every route carries its route contract
+//! ([`aioverload_iam::guard::RouteContract`]) as the `x-aioverload-contract`
 //! extension of its OpenAPI annotation (see [`crate::openapi`]) — the same
 //! wire format the IAM policy generator and guard consume. A route without a
 //! contract is a build-time mistake: [`crate::openapi::contracts`] fails, the

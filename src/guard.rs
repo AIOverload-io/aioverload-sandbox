@@ -20,7 +20,7 @@
 //!    (`guard.token_public_key`, base64) and verifies with
 //!    [`TokenVerifier`] — the same PASETO v4 public verification, the
 //!    same claims, parsed into iam's own
-//!    [`TokenClaims`](aioverload_iam::token::TokenClaims) type.
+//!    [`TokenClaims`] type.
 //! 2. **Fresh principal data.** iam's
 //!    [`PrincipalSource`](aioverload_iam::guard::PrincipalSource) trait
 //!    is host-implemented over the host's store; the sandbox has no
