@@ -5,5 +5,7 @@
 #![deny(missing_docs)]
 
 pub mod manifest;
+pub mod services;
+pub mod toolsets;
 
 pub use aioverload_shared::SharedResult;
