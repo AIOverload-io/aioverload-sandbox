@@ -1,0 +1,1149 @@
+{
+  "components": {
+    "schemas": {
+      "ConnectionInfo": {
+        "additionalProperties": false,
+        "description": "How one service is reached, inside its environment network.\n\nThis is the structure injected into the workspace\n(`.aioverload/services.json`) and returned by the environment API.",
+        "properties": {
+          "credentials": {
+            "$ref": "#/components/schemas/GeneratedCredentials",
+            "description": "The generated credentials, when the service has any."
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Environment variables carrying the connection details (also written\nto `.aioverload/services.env` in the workspace).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "host": {
+            "description": "Hostname of the service container inside the environment network.",
+            "type": "string"
+          },
+          "port": {
+            "description": "Port the service listens on inside the environment network.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service": {
+            "description": "The service catalog id.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Connection URL with the generated credentials.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "host",
+          "port",
+          "url",
+          "env",
+          "credentials"
+        ],
+        "type": "object"
+      },
+      "CopyDirection": {
+        "description": "The direction of a file copy.",
+        "enum": [
+          "in",
+          "out"
+        ],
+        "type": "string"
+      },
+      "CopyFilesRequest": {
+        "additionalProperties": false,
+        "description": "The file-copy request: direction plus the files (in) or paths (out).",
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/CopyDirection",
+            "description": "Which way the files travel."
+          },
+          "files": {
+            "description": "For `in`: the files to copy into the workspace.",
+            "items": {
+              "$ref": "#/components/schemas/FilePayload"
+            },
+            "type": "array"
+          },
+          "paths": {
+            "description": "For `out`: the workspace-relative paths to read back.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "direction"
+        ],
+        "type": "object"
+      },
+      "CopyFilesResponse": {
+        "additionalProperties": false,
+        "description": "The file-copy response.",
+        "properties": {
+          "copied": {
+            "description": "For `in`: how many files landed in the workspace.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "For `out`: the files read back from the workspace.",
+            "items": {
+              "$ref": "#/components/schemas/FilePayload"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "EnvContainer": {
+        "additionalProperties": false,
+        "description": "One toolset container of an environment.",
+        "properties": {
+          "image": {
+            "description": "The pinned image it runs.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Container name.",
+            "type": "string"
+          },
+          "primary": {
+            "description": "Whether this is the primary container.",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "The container state (running, exited, ...).",
+            "type": "string"
+          },
+          "toolset": {
+            "description": "The toolset catalog id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "toolset",
+          "image",
+          "primary",
+          "state"
+        ],
+        "type": "object"
+      },
+      "EnvRecord": {
+        "additionalProperties": false,
+        "description": "One environment, as the API returns it.",
+        "properties": {
+          "created_at": {
+            "description": "Creation timestamp (RFC 3339, UTC).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "The environment id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "description": "Environment name from the manifest.",
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkInfo",
+            "description": "The environment network."
+          },
+          "owner": {
+            "description": "Owner from the manifest.",
+            "type": "string"
+          },
+          "primary_container": {
+            "description": "The primary container's name (default exec target).",
+            "type": "string"
+          },
+          "services": {
+            "description": "The attached services with their connection info.",
+            "items": {
+              "$ref": "#/components/schemas/EnvService"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnvStatus",
+            "description": "The current status."
+          },
+          "toolsets": {
+            "description": "The toolset containers.",
+            "items": {
+              "$ref": "#/components/schemas/EnvContainer"
+            },
+            "type": "array"
+          },
+          "workspace_volume": {
+            "description": "The shared workspace volume.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id",
+          "name",
+          "owner",
+          "created_at",
+          "status",
+          "network",
+          "workspace_volume",
+          "primary_container",
+          "toolsets",
+          "services"
+        ],
+        "type": "object"
+      },
+      "EnvService": {
+        "additionalProperties": false,
+        "description": "One attached service of an environment.",
+        "properties": {
+          "connection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectionInfo",
+                "description": "How to reach it inside the environment network."
+              }
+            ]
+          },
+          "health": {
+            "description": "The last health status (healthy, unhealthy, ...), when a healthcheck\nexists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image": {
+            "description": "The pinned image it runs.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Container name.",
+            "type": "string"
+          },
+          "service": {
+            "description": "The service catalog id.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The container state (running, exited, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "service",
+          "image",
+          "state"
+        ],
+        "type": "object"
+      },
+      "EnvStatus": {
+        "description": "The status of an environment.",
+        "enum": [
+          "ready",
+          "degraded"
+        ],
+        "type": "string"
+      },
+      "EnvSummary": {
+        "additionalProperties": false,
+        "description": "One environment in a listing.",
+        "properties": {
+          "created_at": {
+            "description": "Creation timestamp (RFC 3339, UTC).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "The environment id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "description": "Environment name from the manifest.",
+            "type": "string"
+          },
+          "owner": {
+            "description": "Owner from the manifest.",
+            "type": "string"
+          },
+          "services": {
+            "description": "The attached service catalog ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnvStatus",
+            "description": "The current status."
+          },
+          "toolsets": {
+            "description": "The toolset catalog ids, in manifest order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "env_id",
+          "name",
+          "owner",
+          "created_at",
+          "status",
+          "toolsets",
+          "services"
+        ],
+        "type": "object"
+      },
+      "ErrorDto": {
+        "additionalProperties": false,
+        "description": "The shared API error body.",
+        "properties": {
+          "error": {
+            "description": "The human-readable error.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ExecEvent": {
+        "description": "One streamed event of a running command, the NDJSON wire format of\n`POST /v0/envs/:id/exec`: `{\"type\":\"stdout\",\"text\":\"...\"}` chunks and a\nfinal `{\"type\":\"exit\",\"code\":0}`.",
+        "oneOf": [
+          {
+            "description": "A chunk of standard output.",
+            "properties": {
+              "text": {
+                "description": "The output chunk, decoded as UTF-8 with losses marked.",
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "stdout"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A chunk of standard error.",
+            "properties": {
+              "text": {
+                "description": "The output chunk, decoded as UTF-8 with losses marked.",
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "stderr"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The command finished; this is always the last event of a stream.",
+            "properties": {
+              "code": {
+                "description": "The command's exit code.",
+                "format": "int32",
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "exit"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ExecRequest": {
+        "additionalProperties": false,
+        "description": "The exec request: the command and where it runs.",
+        "properties": {
+          "cmd": {
+            "description": "The command and its arguments, e.g. `[\"uv\", \"--version\"]`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "working_dir": {
+            "description": "Working directory inside the container; defaults to the workspace.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cmd"
+        ],
+        "type": "object"
+      },
+      "FilePayload": {
+        "additionalProperties": false,
+        "description": "One file, base64-encoded for the wire.",
+        "properties": {
+          "content_base64": {
+            "description": "The file contents, base64-encoded.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Path relative to the workspace root.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content_base64"
+        ],
+        "type": "object"
+      },
+      "GeneratedCredentials": {
+        "additionalProperties": false,
+        "description": "The generated credentials of one attached service.",
+        "properties": {
+          "database": {
+            "description": "PostgreSQL: the database; S3: the bucket; Redis: unused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "description": "The generated password (PostgreSQL, Redis) or the S3 secret.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "description": "PostgreSQL: the generated user; S3: the access key; Redis: unused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Manifest": {
+        "additionalProperties": false,
+        "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n};\nmanifest.validate().unwrap();\n```",
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/ResourceLimits",
+            "description": "CPU, memory and process limits applied to every container of the\nenvironment."
+          },
+          "name": {
+            "description": "Environment name: lowercase `[a-z0-9][a-z0-9-]`, at most 48 characters.",
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkPolicy",
+            "description": "Network policy of the environment: no egress unless hosts are explicitly\nallowed."
+          },
+          "owner": {
+            "description": "The principal that created the environment; the future IAM guard turns\nthis into the resource owner the Cedar policies check.",
+            "type": "string"
+          },
+          "services": {
+            "description": "Attached-service catalog ids with their per-environment options.",
+            "items": {
+              "$ref": "#/components/schemas/ServiceRequest"
+            },
+            "type": "array"
+          },
+          "toolsets": {
+            "description": "Toolset catalog ids to install, in order; the first one is the primary\ncontainer where [`crate::exec`] commands run by default.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "toolsets"
+        ],
+        "type": "object"
+      },
+      "NetworkInfo": {
+        "additionalProperties": false,
+        "description": "The environment network.",
+        "properties": {
+          "internal": {
+            "description": "Whether the network is internal (no egress).",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The network name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "internal"
+        ],
+        "type": "object"
+      },
+      "NetworkPolicy": {
+        "additionalProperties": false,
+        "description": "The network policy of an environment.\n\nThe default is **no egress**: the environment network is internal, so the\ncontainer engine itself enforces that nothing leaves. `allowed_hosts`\ndeclares the exceptions — see the module documentation of\n[`crate::orchestrator`] for what v0 does with them.",
+        "properties": {
+          "allowed_hosts": {
+            "description": "Hosts the environment may reach; empty means no egress at all.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ResourceLimits": {
+        "additionalProperties": false,
+        "description": "Resource limits applied to every container of the environment.",
+        "properties": {
+          "cpus": {
+            "description": "CPU reservation in whole cores (1.0 is one core).",
+            "format": "double",
+            "type": "number"
+          },
+          "memory_mb": {
+            "description": "Memory reservation in MiB.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pids": {
+            "description": "Maximum number of processes (kernel pids limit).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ServiceRequest": {
+        "additionalProperties": false,
+        "description": "One attached service: the catalog id plus per-environment options.",
+        "properties": {
+          "id": {
+            "description": "Service catalog id, e.g. `postgres`.",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Options overriding the catalog entry defaults for this environment,\ne.g. `{\"database\": \"app\"}`.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "ToolsetEntry": {
+        "additionalProperties": false,
+        "description": "One toolset catalog entry: everything needed to run the toolset inside an\nisolated environment.",
+        "properties": {
+          "description": {
+            "description": "One-line human description.",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Environment variables set in the toolset container (writable paths\nmust live under `/tmp` or `/workspace`: the root filesystem is\nread-only).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "id": {
+            "description": "Catalog id, referenced by the manifest's `toolsets` list.",
+            "type": "string"
+          },
+          "image": {
+            "description": "Container image with a pinned tag (never `latest`).",
+            "type": "string"
+          },
+          "pre_installed": {
+            "description": "Tools pre-installed in the image, informational for the catalog API.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "setup_commands": {
+            "description": "Commands run inside the container right after boot, before the\nenvironment is ready.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user": {
+            "description": "The user the container runs as — a non-root uid, enforced by\n[`crate::isolation`].",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "image",
+          "user"
+        ],
+        "type": "object"
+      },
+      "WorkspaceFile": {
+        "additionalProperties": false,
+        "description": "One file of the workspace, path relative to `/workspace`.",
+        "properties": {
+          "contents": {
+            "description": "The file contents, standard transmission encoding per the API\n(base64 in the HTTP API).",
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Path relative to the workspace root, POSIX separators, no leading `/`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "contents"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Agent environments: declarative manifests, toolset and service catalogs as data, isolation by default. v0 is unstable.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "AiOverload Sandbox",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v0/envs": {
+      "get": {
+        "operationId": "list_envs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/EnvSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Every environment, from the engine's labels"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          }
+        },
+        "summary": "Lists running environments with owners and status.",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.list",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_env",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Manifest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvRecord"
+                }
+              }
+            },
+            "description": "The environment was created and is ready"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Creation failed; the partial environment was destroyed"
+          }
+        },
+        "summary": "Creates an environment from a manifest.",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.create",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": true
+          }
+        }
+      }
+    },
+    "/v0/envs/{id}": {
+      "delete": {
+        "operationId": "destroy_env",
+        "parameters": [
+          {
+            "description": "The environment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The environment is destroyed; nothing is left behind"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "No environment with this id"
+          }
+        },
+        "summary": "Destroys an environment: network, containers and volumes.",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.destroy",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      },
+      "get": {
+        "operationId": "read_env",
+        "parameters": [
+          {
+            "description": "The environment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvRecord"
+                }
+              }
+            },
+            "description": "The environment"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "No environment with this id"
+          }
+        },
+        "summary": "Reads one environment: containers, services, connection info.",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.read",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/envs/{id}/exec": {
+      "post": {
+        "operationId": "exec_env",
+        "parameters": [
+          {
+            "description": "The environment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {}
+            },
+            "description": "The output stream: one ExecEvent JSON object per line"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "No environment with this id"
+          }
+        },
+        "summary": "Executes a command in the environment's primary container and streams\nits output back as NDJSON (one [`ExecEvent`] per line, ending with the\n`exit` event).",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.exec",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/envs/{id}/files": {
+      "post": {
+        "operationId": "copy_files",
+        "parameters": [
+          {
+            "description": "The environment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopyFilesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopyFilesResponse"
+                }
+              }
+            },
+            "description": "The copy result"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "No environment with this id"
+          }
+        },
+        "summary": "Copies files in or out of the environment workspace.",
+        "tags": [
+          "envs"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.envs.files",
+          "resource": {
+            "kind": "sandbox/env",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/toolsets": {
+      "get": {
+        "operationId": "list_toolsets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ToolsetEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The toolset catalog"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            },
+            "description": "Denied by the guard"
+          }
+        },
+        "summary": "Lists built-in and configured toolsets with their pinned versions.",
+        "tags": [
+          "toolsets"
+        ],
+        "x-aioverload-contract": {
+          "access": "signed_in",
+          "action": "sandbox.toolsets.list",
+          "resource": {
+            "kind": "sandbox/toolset",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "this service",
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Create, list, inspect, exec, file copy and destroy environments",
+      "name": "envs"
+    },
+    {
+      "description": "The toolset catalog as data",
+      "name": "toolsets"
+    }
+  ]
+}
