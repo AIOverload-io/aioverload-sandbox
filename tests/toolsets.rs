@@ -246,6 +246,14 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
     );
     assert!(String::from_utf8_lossy(&outcome.stdout).contains("ready"));
 
+    // the successful environment must not outlive the test either
+    orchestrator.destroy_env(record.env_id).await?;
+    let envs = orchestrator.list_envs().await?;
+    assert!(
+        envs.iter().all(|env| env.env_id != record.env_id),
+        "the setup-commands environment is destroyed with the test"
+    );
+
     // a failing setup command must fail creation and clean up after itself
     let mut broken = aioverload_sandbox::toolsets::SHELL.to_entry();
     broken.id = "broken".into();
@@ -328,5 +336,26 @@ async fn unknown_toolsets_are_rejected_before_any_engine_call()
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cobol"));
+    Ok(())
+}
+
+/// The suite-end sweep: residue from crashed or killed runs must not
+/// accumulate on the engine. The threshold (15 minutes) is far above the
+/// lifetime of any environment in this suite, so the sweep never touches
+/// the young environments of a parallel test — the assertion pins that.
+#[tokio::test]
+async fn the_suite_sweep_spares_young_environments() -> aioverload_sandbox::SharedResult<()> {
+    let orchestrator = orchestrator().await?;
+    let record = orchestrator
+        .create_env(&manifest("toolset-sweep-guard", "shell"))
+        .await?;
+    let swept = orchestrator
+        .gc_sweep(std::time::Duration::from_secs(900))
+        .await?;
+    assert!(
+        !swept.contains(&record.env_id),
+        "a live young environment is never swept"
+    );
+    orchestrator.destroy_env(record.env_id).await?;
     Ok(())
 }
