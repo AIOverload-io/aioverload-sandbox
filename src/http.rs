@@ -130,7 +130,8 @@ pub enum ResourceSelector {
 /// id comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceSpec {
-    /// The Cedar entity type name, e.g. `sandbox/env`, `sandbox/toolset`.
+    /// The Cedar entity type id, e.g. `SandboxEnv`, `SandboxToolset` — a valid
+    /// Cedar identifier: entity type ids must not contain `/`.
     pub kind: String,
     /// Where the resource id comes from.
     pub selector: ResourceSelector,
@@ -465,7 +466,7 @@ fn env_id(raw: String) -> Result<Uuid, ApiError> {
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.create",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "literal", "id": "new"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "new"}},
             "who": {"roles": [], "self_resource": true}
         }))
     )
@@ -498,7 +499,7 @@ async fn create_env(
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.list",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "literal", "id": "all"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "all"}},
             "who": {"roles": ["org-admin"], "self_resource": false}
         }))
     )
@@ -524,7 +525,7 @@ async fn list_envs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<EnvSum
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.read",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "path_param", "name": "id"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
             "who": {"roles": ["org-admin"], "self_resource": false}
         }))
     )
@@ -558,7 +559,7 @@ async fn read_env(
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.destroy",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "path_param", "name": "id"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
             "who": {"roles": ["org-admin"], "self_resource": false}
         }))
     )
@@ -607,7 +608,7 @@ pub struct ExecRequest {
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.exec",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "path_param", "name": "id"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
             "who": {"roles": ["org-admin"], "self_resource": false}
         }))
     )
@@ -724,7 +725,7 @@ pub struct CopyFilesResponse {
         ("x-aioverload-contract" = json!({
             "action": "sandbox.envs.files",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "path_param", "name": "id"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
             "who": {"roles": ["org-admin"], "self_resource": false}
         }))
     )
@@ -798,7 +799,7 @@ async fn copy_files(
         ("x-aioverload-contract" = json!({
             "action": "sandbox.toolsets.list",
             "access": "signed_in",
-            "resource": {"kind": "sandbox/toolset", "selector": {"from": "literal", "id": "all"}},
+            "resource": {"kind": "SandboxToolset", "selector": {"from": "literal", "id": "all"}},
             "who": {"roles": [], "self_resource": false}
         }))
     )
@@ -898,7 +899,7 @@ mod tests {
             "path": "/v0/envs",
             "operation_id": "create_env",
             "action": "sandbox.envs.create",
-            "resource": {"kind": "sandbox/env", "selector": {"from": "literal", "id": "new"}},
+            "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "new"}},
             "access": "signed_in",
             "who": {"roles": [], "self_resource": true}
         }"#;

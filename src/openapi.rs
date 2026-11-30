@@ -266,7 +266,7 @@ mod tests {
                 name: "id".to_string()
             }
         );
-        assert_eq!(find("sandbox.envs.read").resource.kind, "sandbox/env");
+        assert_eq!(find("sandbox.envs.read").resource.kind, "SandboxEnv");
         assert_eq!(
             find("sandbox.envs.list").resource.selector,
             http::ResourceSelector::Literal {
@@ -284,7 +284,7 @@ mod tests {
         );
         assert_eq!(
             find("sandbox.toolsets.list").resource.kind,
-            "sandbox/toolset"
+            "SandboxToolset"
         );
     }
 

@@ -714,7 +714,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.list",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "literal",
               "id": "all"
@@ -780,7 +780,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.create",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "literal",
               "id": "new"
@@ -841,7 +841,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.destroy",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "path_param",
               "name": "id"
@@ -909,7 +909,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.read",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "path_param",
               "name": "id"
@@ -985,7 +985,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.exec",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "path_param",
               "name": "id"
@@ -1065,7 +1065,7 @@
           "access": "signed_in",
           "action": "sandbox.envs.files",
           "resource": {
-            "kind": "sandbox/env",
+            "kind": "SandboxEnv",
             "selector": {
               "from": "path_param",
               "name": "id"
@@ -1116,7 +1116,7 @@
           "access": "signed_in",
           "action": "sandbox.toolsets.list",
           "resource": {
-            "kind": "sandbox/toolset",
+            "kind": "SandboxToolset",
             "selector": {
               "from": "literal",
               "id": "all"
