@@ -111,7 +111,7 @@ async fn run(args: Args) -> SharedResult<()> {
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
         aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
     );
-    let verifier = guard::TokenVerifier::from_public_key_b64(&config.guard.token_public_key)?;
+    let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
     let principals = guard::IamPrincipalSource::new(
         &config.guard.iam_url,
         std::time::Duration::from_millis(config.guard.iam_connect_timeout_ms),
