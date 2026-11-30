@@ -1,10 +1,11 @@
-# Prerequisites: the sibling crates AIOverload-io/aioverload-shared AND
-# AIOverload-io/aioverload-events must exist on the GitHub remote (their
-# mains pushed) before this repository's CI can pass — the crate depends on
-# both through path dependencies and every job checks them out next to this
-# one. Push order: shared first, then events, then sandbox. If the org
-# repositories are private, those sibling checkouts additionally need a
-# GitHub App token (the same pattern the release-plz credentials use).
+# Prerequisites: the sibling crates AIOverload-io/aioverload-shared,
+# AIOverload-io/aioverload-events AND AIOverload-io/aioverload-iam must
+# exist on the GitHub remote (their mains pushed) before this repository's
+# CI can pass — the crate depends on all three through path dependencies
+# and every job checks them out next to this one. Push order: shared
+# first, then events, then iam, then sandbox. If the org repositories are
+# private, those sibling checkouts additionally need a GitHub App token
+# (the same pattern the release-plz credentials use).
 
 name: ci
 
@@ -21,12 +22,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # The crate depends on its sibling aioverload-shared and
-      # aioverload-events through path dependencies; CI fetches both next
-      # to this checkout, mirroring the local layout. If the org repos are
-      # private, these checkouts need a GitHub App token at push time (the
-      # same pattern the release-plz credentials use) — to be configured
-      # when the repos are pushed.
+      # The crate depends on its siblings aioverload-shared,
+      # aioverload-events and aioverload-iam through path dependencies
+      # (and the guard tests read iam's committed contracts); CI fetches
+      # all three next to this checkout, mirroring the local layout. If
+      # the org repos are private, these checkouts need a GitHub App
+      # token at push time (the same pattern the release-plz credentials
+      # use) — to be configured when the repos are pushed.
       - uses: actions/checkout@v5
         with:
           repository: AIOverload-io/aioverload-shared
@@ -35,10 +37,15 @@ jobs:
         with:
           repository: AIOverload-io/aioverload-events
           path: events-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-iam
+          path: iam-checkout
       - name: Place the sibling crates next to this checkout
         run: |
           mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
           mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -57,10 +64,15 @@ jobs:
         with:
           repository: AIOverload-io/aioverload-events
           path: events-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-iam
+          path: iam-checkout
       - name: Place the sibling crates next to this checkout
         run: |
           mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
           mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -80,14 +92,21 @@ jobs:
         with:
           repository: AIOverload-io/aioverload-events
           path: events-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-iam
+          path: iam-checkout
       - name: Place the sibling crates next to this checkout
         run: |
           mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
           mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: Swatinem/rust-cache@v2
       # integration tests drive real Docker through bollard: toolset and
-      # service containers, a real NATS for the lifecycle events; the hosted
-      # runners ship with Docker, so no extra setup is needed
+      # service containers, a real NATS for the lifecycle events, and the
+      # guarded stack — real Postgres, real NATS, the iam server in
+      # process; the hosted runners ship with Docker, so no extra setup is
+      # needed
       - run: cargo test --locked
       - run: cargo doc --locked --no-deps
         env:
@@ -106,10 +125,15 @@ jobs:
         with:
           repository: AIOverload-io/aioverload-events
           path: events-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-iam
+          path: iam-checkout
       - name: Place the sibling crates next to this checkout
         run: |
           mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
           mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - name: Audit the dependency tree
         uses: taiki-e/install-action@v2
         with:
