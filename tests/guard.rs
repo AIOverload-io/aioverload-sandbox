@@ -9,8 +9,16 @@
 //!
 //! - the org-admin creates, lists, inspects, execs (a real `uv
 //!   --version` in a real environment), copies files and destroys;
-//! - a plain authenticated principal can create and list toolsets, but
-//!   is denied list/exec/destroy — the admins-only interim of v0;
+//! - a plain authenticated principal owns what it creates: the full
+//!   owner loop (create, read, exec, files) over its own environment,
+//!   a third principal denied on it and audited, and the collection
+//!   list still org-admin;
+//! - a delegated agent with a verified chain exercises the delegator's
+//!   authority: it creates (so the delegator owns), reads, execs and
+//!   copies on the environment, with the allow naming the agent, the
+//!   delegator and the delegation record — and every broken chain
+//!   (a foreign agent's delegation, exceeded scopes, revocation,
+//!   expiry, an unreachable iam) denies fail-closed;
 //! - an undeclared route grafts to `403`, a missing token to `401`, and
 //!   the public infrastructure routes answer without any token;
 //! - every allow and every deny lands on the audit trail — asserted
