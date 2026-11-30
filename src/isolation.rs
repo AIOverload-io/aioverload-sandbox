@@ -127,6 +127,41 @@ pub fn verify(config: &HostConfig, user: &str, expect_tmpfs: &[&str]) -> Result<
             "the container user is `{user}` (non-root required)"
         ));
     }
+    if config.cap_add.as_ref().is_some_and(|caps| !caps.is_empty()) {
+        return refuse("capabilities are added".into());
+    }
+    verify_common(config, expect_tmpfs)
+}
+
+/// Verifies the bootstrap container: the one documented exception to the
+/// envelope — it runs as uid 0 because nothing else can hand the fresh
+/// workspace volume to the toolset user — pinned to exactly that exception:
+/// no network, only the `CHOWN` capability added, every other envelope
+/// setting in place.
+///
+/// # Errors
+///
+/// Returns one clear error naming the missing or wrong setting.
+pub fn verify_bootstrap(config: &HostConfig, user: &str) -> Result<(), String> {
+    let refuse = |what: String| Err(format!("bootstrap envelope violated: {what}"));
+    if user != "0" {
+        return refuse(format!("the bootstrap must run as uid 0, not `{user}`"));
+    }
+    if config.network_mode.as_deref() != Some("none") {
+        return refuse("the bootstrap must be attached to no network".into());
+    }
+    let added = config.cap_add.as_deref().unwrap_or(&[]);
+    if added.len() != 1 || added[0] != "CHOWN" {
+        return refuse("the bootstrap may add exactly the CHOWN capability".into());
+    }
+    verify_common(config, &[])
+}
+
+/// The settings every container shares, the bootstrap included: read-only
+/// root filesystem, never privileged, all capabilities dropped,
+/// no-new-privileges, resource limits, and the expected tmpfs mounts.
+fn verify_common(config: &HostConfig, expect_tmpfs: &[&str]) -> Result<(), String> {
+    let refuse = |what: String| Err(format!("isolation envelope violated: {what}"));
     if config.readonly_rootfs != Some(true) {
         return refuse("the root filesystem is not read-only".into());
     }
@@ -144,9 +179,6 @@ pub fn verify(config: &HostConfig, user: &str, expect_tmpfs: &[&str]) -> Result<
     };
     if !security_opt.iter().any(|opt| opt == "no-new-privileges") {
         return refuse("no-new-privileges is not set".into());
-    }
-    if config.cap_add.as_ref().is_some_and(|caps| !caps.is_empty()) {
-        return refuse("capabilities are added".into());
     }
     if config.nano_cpus.unwrap_or(0) <= 0 {
         return refuse("no CPU limit is set".into());
@@ -218,6 +250,38 @@ mod tests {
         assert_eq!(
             tmpfs.get("/tmp").map(String::as_str),
             Some("rw,noexec,nosuid,size=67108864")
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_check_pins_its_documented_exception() {
+        let mut config = envelope(&ResourceLimits::default());
+        config.network_mode = Some("none".into());
+        config.cap_add = Some(vec!["CHOWN".into()]);
+        assert!(verify_bootstrap(&config, "0").is_ok());
+
+        // any drift from the pinned exception bites
+        assert!(
+            verify_bootstrap(&config, "1000")
+                .unwrap_err()
+                .contains("uid 0")
+        );
+        let mut online = config.clone();
+        online.network_mode = None;
+        assert!(
+            verify_bootstrap(&online, "0")
+                .unwrap_err()
+                .contains("no network")
+        );
+        let mut caps = config.clone();
+        caps.cap_add = Some(vec!["CHOWN".into(), "SYS_ADMIN".into()]);
+        assert!(verify_bootstrap(&caps, "0").unwrap_err().contains("CHOWN"));
+        let mut weak = config;
+        weak.readonly_rootfs = Some(false);
+        assert!(
+            verify_bootstrap(&weak, "0")
+                .unwrap_err()
+                .contains("read-only")
         );
     }
 

@@ -259,6 +259,16 @@ impl Orchestrator {
             for dir in &entry.tmpfs_dirs {
                 isolation::add_tmpfs(&mut host_config, dir, isolation::TMPFS_SIZE);
             }
+            // the envelope bites at create time: whatever a catalog entry
+            // says (config extras included), the planned container either
+            // carries the full envelope or the environment is refused here
+            let mut expect_tmpfs: Vec<&str> = entry.tmpfs_dirs.iter().map(String::as_str).collect();
+            if let Some(path) = &entry.data_path
+                && entry.data_tmpfs_mb.is_some()
+            {
+                expect_tmpfs.push(path);
+            }
+            isolation::verify(&host_config, &entry.user, &expect_tmpfs)?;
             let mut env = env_lines(&entry.env);
             let mut cmd = entry.command.clone();
             match &entry.credentials {
@@ -322,6 +332,9 @@ impl Orchestrator {
             let mut host_config = isolation::envelope(&manifest.limits);
             let binds = host_config.binds.get_or_insert_with(Vec::new);
             binds.push(format!("{workspace_volume}:{WORKSPACE_PATH}"));
+            // same bite at create time: no planned toolset container may
+            // escape the envelope, whatever the catalog entry says
+            isolation::verify(&host_config, &entry.user, &[])?;
             let mut extra = BTreeMap::new();
             if primary {
                 extra.insert(
@@ -373,6 +386,9 @@ impl Orchestrator {
             healthcheck: None,
             aliases: vec![],
         };
+        // the bootstrap's exception is pinned, not assumed: uid 0, no
+        // network, exactly CHOWN — anything else is a bug, refused loudly
+        isolation::verify_bootstrap(&bootstrap.host_config, &bootstrap.user)?;
 
         Ok(EnvPlan {
             env_id,
@@ -1482,6 +1498,14 @@ mod tests {
         }
     }
 
+    fn orchestrator_with(toolsets: ToolsetCatalog, services: ServiceCatalog) -> Orchestrator {
+        Orchestrator {
+            toolsets,
+            services,
+            ..orchestrator()
+        }
+    }
+
     fn manifest(toolsets: &[&str], services: &[&str]) -> Manifest {
         Manifest {
             name: "demo".into(),
@@ -1688,6 +1712,42 @@ mod tests {
         assert!(
             err.to_string().contains("twice"),
             "duplicate services are rejected"
+        );
+    }
+
+    #[test]
+    fn a_catalog_toolset_running_as_root_is_refused_at_plan_time() {
+        let mut root_shell = crate::toolsets::SHELL.to_entry();
+        root_shell.id = "root-shell".into();
+        root_shell.user = "0".into();
+        let orchestrator = orchestrator_with(
+            ToolsetCatalog::with_extras(vec![root_shell]),
+            ServiceCatalog::builtins(),
+        );
+        let err = orchestrator
+            .plan_env(&manifest(&["root-shell"], &[]))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("the container user is `0`"),
+            "the refusal must name the violation: {err}"
+        );
+    }
+
+    #[test]
+    fn a_catalog_service_running_as_root_is_refused_at_plan_time() {
+        let mut root_pg = crate::services::POSTGRES.to_entry();
+        root_pg.id = "root-pg".into();
+        root_pg.user = "0".into();
+        let orchestrator = orchestrator_with(
+            ToolsetCatalog::builtins(),
+            ServiceCatalog::with_extras(vec![root_pg]),
+        );
+        let err = orchestrator
+            .plan_env(&manifest(&["shell"], &["root-pg"]))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("the container user is `0`"),
+            "the refusal must name the violation: {err}"
         );
     }
 
