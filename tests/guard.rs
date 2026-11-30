@@ -175,6 +175,14 @@ struct Stack {
     iam_server: tokio::task::JoinHandle<TestResult<()>>,
     /// The environments the test created, for teardown.
     envs: Vec<Uuid>,
+    /// The platform signing authority the iam server was booted with —
+    /// the test harness holds it the way iam's own tests do, to mint
+    /// chain-broken tokens that still verify (the daemon holds only the
+    /// public half; production never signs here).
+    authority: Arc<aioverload_iam::TokenAuthority>,
+    /// The test Postgres URL, for delegation surgery (revocation and
+    /// expiry mid-life, the way an operator would).
+    db_url: String,
 }
 
 impl Stack {
@@ -331,7 +339,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     let state = Arc::new(IamState::new(
         config,
         store.pool().clone(),
-        tokens,
+        tokens.clone(),
         policies,
         audit,
     ));
@@ -441,6 +449,8 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         daemon,
         iam_server,
         envs: Vec::new(),
+        authority: tokens.clone(),
+        db_url: db_url.clone(),
     };
     stack.admin = stack.exchange_password("admin", &admin_password).await?;
     Ok(stack)
@@ -909,6 +919,290 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "the trail carries the delegated list deny with the delegation record it rode"
         );
     }
+    // --- the delegated agent's ownership loop (the design point) ------
+    // the chain-valid agent now exercises the delegator's authority on
+    // owner-gated routes: it creates, reads, execs, copies and destroys
+    // — and the environment belongs to the delegator, so the loop closes
+    // through the resolver, not through any admin
+    let agent_id: Uuid = minted["agent_id"].as_str().expect("the agent id").parse()?;
+    let delegation_id: Uuid = minted["delegation_id"]
+        .as_str()
+        .expect("the delegation id")
+        .parse()?;
+    let agent_token = Token {
+        token: minted["token"]
+            .as_str()
+            .expect("the agent token")
+            .to_string(),
+        principal_id: agent_id,
+    };
+    let agent_client = stack.client(&agent_token)?;
+    let delegator_client = stack.client(&delegator)?;
+    let agent_manifest = Manifest {
+        name: "guard-delegated".into(),
+        owner: "integration-test".into(),
+        toolsets: vec!["shell".into()],
+        services: vec![],
+        limits: ResourceLimits::default(),
+        network: NetworkPolicy::default(),
+    };
+    let agent_record = agent_client.create_env(&agent_manifest).await?;
+    stack.envs.push(agent_record.env_id);
+
+    let inspected = agent_client.get_env(agent_record.env_id).await?;
+    assert_eq!(
+        inspected.env_id, agent_record.env_id,
+        "the agent reads the delegator's env"
+    );
+    let outcome = agent_client
+        .exec(agent_record.env_id, vec!["echo".into(), "delegated".into()])
+        .await?;
+    assert_eq!(
+        outcome.exit_code, 0,
+        "the agent execs in the delegator's env"
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout).trim(), "delegated");
+    agent_client
+        .copy_in(
+            agent_record.env_id,
+            vec![aioverload_sandbox::http::FilePayload {
+                path: "notes/delegated.txt".into(),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(b"via chain"),
+            }],
+        )
+        .await?;
+    let files = agent_client
+        .copy_out(agent_record.env_id, vec!["notes/delegated.txt".into()])
+        .await?;
+    assert_eq!(files.len(), 1, "the agent copies files through the chain");
+
+    // the delegator owns what its agent created: bob reads the same
+    // environment with his own token
+    let delegator_own = delegator_client.get_env(agent_record.env_id).await?;
+    assert_eq!(
+        delegator_own.env_id, agent_record.env_id,
+        "the delegator owns what its agent created"
+    );
+    // ...and a stranger is denied on it, like on any owner's environment
+    let response = stranger_client
+        .http()
+        .get(format!("{sandbox_base}/v0/envs/{}", agent_record.env_id))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "a stranger is denied on the delegator's environment"
+    );
+
+    // the trail: the agent's owner-gated allows name the agent as the
+    // principal, the delegator as the actor, and the delegation record
+    let response = reqwest::Client::new()
+        .get(format!("{iam_base}/v0/audit?kind=allow&limit=500"))
+        .bearer_auth(&stack.admin.token)
+        .send()
+        .await?;
+    let page: Value = response.json().await?;
+    let named_allow = page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry["source"].as_str() == Some(guard::SERVICE)
+                && entry["action"].as_str() == Some("sandbox.envs.exec")
+                && entry["principal_id"].as_str() == Some(agent_id.to_string().as_str())
+                && entry["context"]["actor_id"].as_str()
+                    == Some(delegator.principal_id.to_string().as_str())
+                && entry["context"]["delegation_id"].as_str()
+                    == Some(delegation_id.to_string().as_str())
+        });
+    assert!(
+        named_allow,
+        "the agent's exec names the agent, the delegator and the delegation record"
+    );
+
+    // a fresh delegation for a second agent, then expiry mid-life
+    let mint_b = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/delegations"))
+        .bearer_auth(&delegator.token)
+        .json(&json!({
+            "agent_name": "guard-agent-b",
+            "scopes": ["events.sandbox"],
+            "ttl_seconds": 300,
+        }))
+        .send()
+        .await?;
+    assert_eq!(mint_b.status(), 201, "iam mints the second delegation");
+    let minted_b: Value = mint_b.json().await?;
+    let agent_b_id: Uuid = minted_b["agent_id"]
+        .as_str()
+        .expect("the agent id")
+        .parse()?;
+    let delegation_b_id: Uuid = minted_b["delegation_id"]
+        .as_str()
+        .expect("the delegation id")
+        .parse()?;
+    // a token minted for a different agent than its delegation names —
+    // signed by the platform pair, so verification passes and only the
+    // chain check catches it
+    let mismatched = stack
+        .authority
+        .issue(aioverload_iam::token::TokenRequest {
+            subject: agent_b_id,
+            kind: aioverload_iam::principal::PrincipalKind::Agent,
+            scopes: &["events.sandbox".to_string()],
+            on_behalf_of: Some(aioverload_iam::Actor {
+                id: delegator.principal_id,
+                kind: aioverload_iam::principal::PrincipalKind::Human,
+                delegation_id: Some(delegation_id),
+            }),
+            ttl: Duration::from_secs(60),
+        })?
+        .token;
+    let response = reqwest::Client::new()
+        .get(format!("{sandbox_base}/v0/toolsets"))
+        .bearer_auth(&mismatched)
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    // iam's own introspection contract refuses first: the caller is not
+    // a party of the delegation it claims, so the read is denied at
+    // iam's door and the sandbox fails closed. (The sandbox's own
+    // agent-match check fires when the record is readable — the
+    // decision table proves it; through iam, the parties-only owner
+    // gate is the earlier, stronger check.)
+    assert_eq!(
+        status, 503,
+        "a token whose agent is not its delegation's agent denies: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("refused the delegation read")),
+        "the refusal names what iam refused: {body}"
+    );
+
+    // a token claiming scopes beyond its delegation — same story
+    let overscoped = stack
+        .authority
+        .issue(aioverload_iam::token::TokenRequest {
+            subject: agent_id,
+            kind: aioverload_iam::principal::PrincipalKind::Agent,
+            scopes: &["events.sandbox".to_string(), "events.audit".to_string()],
+            on_behalf_of: Some(aioverload_iam::Actor {
+                id: delegator.principal_id,
+                kind: aioverload_iam::principal::PrincipalKind::Human,
+                delegation_id: Some(delegation_id),
+            }),
+            ttl: Duration::from_secs(60),
+        })?
+        .token;
+    let response = reqwest::Client::new()
+        .get(format!("{sandbox_base}/v0/toolsets"))
+        .bearer_auth(&overscoped)
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    assert_eq!(
+        status, 403,
+        "a token claiming more than its delegation grants denies: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("scopes exceed")),
+        "the denial names the scope violation: {body}"
+    );
+
+    // --- the chain breaking, one failure at a time -------------------
+    // revocation mid-life: the same token, denied on its next use
+    let pool = sqlx::postgres::PgPool::connect(&stack.db_url).await?;
+    let rows = sqlx::query("UPDATE delegations SET revoked_at = now() WHERE id = $1")
+        .bind(delegation_id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(rows.rows_affected(), 1, "the delegation row exists");
+    let response = agent_client
+        .http()
+        .get(format!("{sandbox_base}/v0/envs/{}", agent_record.env_id))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    // revoked mid-life: iam's own guard denies the broken chain at its
+    // door, so the agent's freshness reads are refused and the sandbox
+    // fails closed — never a pass. (The sandbox's own chain check names
+    // the revocation when the record is still readable — the decision
+    // table proves that path; here the refusal happens one guard
+    // earlier.)
+    assert_eq!(status, 503, "a revoked delegation denies the agent: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("fails closed")),
+        "the refusal names the fail-closed path: {body}"
+    );
+
+    // expired mid-life, after the mismatch and overscope proofs used
+    // the live second delegation
+    let rows = sqlx::query(
+        "UPDATE delegations SET expires_at = now() - interval '5 seconds' WHERE id = $1",
+    )
+    .bind(delegation_b_id)
+    .execute(&pool)
+    .await?;
+    assert_eq!(rows.rows_affected(), 1, "the second delegation row exists");
+    let response = reqwest::Client::new()
+        .get(format!("{sandbox_base}/v0/toolsets"))
+        .bearer_auth(minted_b["token"].as_str().expect("the token"))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    // expired mid-life: the same double denial — iam refuses the
+    // broken chain's freshness reads, the sandbox fails closed
+    assert_eq!(
+        status, 503,
+        "an expired delegation denies the agent: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("fails closed")),
+        "the refusal names the fail-closed path: {body}"
+    );
+
+    // the admin destroys what the test created, through the API
+    for env_id in stack.envs.clone() {
+        admin_client.destroy_env(env_id).await?;
+    }
+    stack.envs.clear();
+
+    // --- iam unreachable: the guard fails closed ---------------------
+    // the principal read cannot even happen, so every guarded request
+    // degrades to 503 — an honest, retryable outage signal
+    stack.iam_server.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = plain_client
+        .http()
+        .get(format!("{sandbox_base}/v0/envs/{}", plain_record.env_id))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    assert_eq!(
+        status, 503,
+        "an unreachable iam fails closed per request: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("fails closed")),
+        "the denial names the fail-closed path: {body}"
+    );
+
     // iam's own decisions are on the same trail: the guard's
     // principal reads (the sandbox's freshness calls) are iam allows
     let iam_principal_reads = trail
@@ -920,10 +1214,5 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         "the sandbox's freshness reads are audited by iam itself"
     );
 
-    // the admin destroys what the test created, through the API
-    for env_id in stack.envs.clone() {
-        admin_client.destroy_env(env_id).await?;
-    }
-    stack.envs.clear();
     Ok(())
 }
