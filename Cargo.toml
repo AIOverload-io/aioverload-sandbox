@@ -1,0 +1,29 @@
+[package]
+name = "aioverload-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Agent sandbox for AiOverload: container environments driven by declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, and the guarded environment API."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+axum = { version = "0.8", features = ["json"] }
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+bollard = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[profile.release]
+lto = "thin"
