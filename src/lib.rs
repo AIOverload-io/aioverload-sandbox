@@ -6,8 +6,10 @@
 
 pub mod events;
 pub mod exec;
+pub mod http;
 pub mod isolation;
 pub mod manifest;
+pub mod openapi;
 pub mod orchestrator;
 pub mod services;
 pub mod toolsets;
