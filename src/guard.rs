@@ -7,7 +7,7 @@
 //! not provide to a foreign service:
 //!
 //! 1. **Token verification with iam's own public-key verifier.** iam
-//!    ships [`TokenVerifier`](aioverload_iam::token::TokenVerifier) —
+//!    ships [`TokenVerifier`] —
 //!    public-key-only PASETO v4 verification, the same type its
 //!    `TokenAuthority` holds and delegates to, so issuer and consumer
 //!    verify identically by construction (ADR-0012). The sandbox
