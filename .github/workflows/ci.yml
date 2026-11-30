@@ -1,0 +1,117 @@
+# Prerequisites: the sibling crates AIOverload-io/aioverload-shared AND
+# AIOverload-io/aioverload-events must exist on the GitHub remote (their
+# mains pushed) before this repository's CI can pass — the crate depends on
+# both through path dependencies and every job checks them out next to this
+# one. Push order: shared first, then events, then sandbox. If the org
+# repositories are private, those sibling checkouts additionally need a
+# GitHub App token (the same pattern the release-plz credentials use).
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # The crate depends on its sibling aioverload-shared and
+      # aioverload-events through path dependencies; CI fetches both next
+      # to this checkout, mirroring the local layout. If the org repos are
+      # private, these checkouts need a GitHub App token at push time (the
+      # same pattern the release-plz credentials use) — to be configured
+      # when the repos are pushed.
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-shared
+          path: shared-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-events
+          path: events-checkout
+      - name: Place the sibling crates next to this checkout
+        run: |
+          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
+          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Sibling crate checkouts — see the note in the fmt job.
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-shared
+          path: shared-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-events
+          path: events-checkout
+      - name: Place the sibling crates next to this checkout
+        run: |
+          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
+          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Sibling crate checkouts — see the note in the fmt job.
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-shared
+          path: shared-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-events
+          path: events-checkout
+      - name: Place the sibling crates next to this checkout
+        run: |
+          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
+          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+      - uses: Swatinem/rust-cache@v2
+      # integration tests drive real Docker through bollard: toolset and
+      # service containers, a real NATS for the lifecycle events; the hosted
+      # runners ship with Docker, so no extra setup is needed
+      - run: cargo test --locked
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Sibling crate checkouts — see the note in the fmt job.
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-shared
+          path: shared-checkout
+      - uses: actions/checkout@v5
+        with:
+          repository: AIOverload-io/aioverload-events
+          path: events-checkout
+      - name: Place the sibling crates next to this checkout
+        run: |
+          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
+          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
+      - name: Audit the dependency tree
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
