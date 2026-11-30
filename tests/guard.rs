@@ -667,6 +667,68 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         .await?;
     assert_eq!(response.status(), 401, "a foreign token fails verification");
 
+    // a delegated agent token: minted through iam's real delegation flow
+    // (a proper scope subset), denied fail-closed by the sandbox — the
+    // launcher-critical behavior, proven against iam's own minting
+    let delegator_password = "guard-test-delegator".to_string();
+    let create_delegator = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/principals"))
+        .bearer_auth(&stack.admin.token)
+        .json(&json!({
+            "kind": "human",
+            "name": "delegator",
+            "password": delegator_password,
+            "roles": [],
+            "scopes": ["events.sandbox", "events.agent"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        create_delegator.status(),
+        201,
+        "the admin creates the delegator: {}",
+        create_delegator.text().await?
+    );
+    let delegator = stack
+        .exchange_password("delegator", &delegator_password)
+        .await?;
+    let mint = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/delegations"))
+        .bearer_auth(&delegator.token)
+        .json(&json!({
+            "agent_name": "guard-agent",
+            "scopes": ["events.sandbox"],
+            "ttl_seconds": 300,
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        mint.status(),
+        201,
+        "iam mints the delegation: {}",
+        mint.text().await?
+    );
+    let minted: Value = mint.json().await?;
+    let agent_token = minted["token"]
+        .as_str()
+        .expect("the agent token")
+        .to_string();
+    assert!(
+        minted["delegation_id"].as_str().is_some(),
+        "the minted delegation carries its record id"
+    );
+    let response = reqwest::Client::new()
+        .get(format!("{sandbox_base}/v0/envs"))
+        .bearer_auth(&agent_token)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "a delegated agent token is denied fail-closed, not guessed at: {}",
+        response.text().await?
+    );
+
     // --- the audit trail, through iam's own query ---------------------
     // iam's subscriber persists this service's events off the bus; the
     // trail must show the allows and the denies with their actions
@@ -732,6 +794,31 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         assert!(
             sandbox_denies.contains(&expected),
             "the trail shows the deny for {expected}; got {sandbox_denies:?}"
+        );
+    }
+    // the delegated-agent denial lands on the trail with its reason —
+    // query iam's page for the raw entries once more
+    {
+        let response = reqwest::Client::new()
+            .get(format!("{iam_base}/v0/audit?kind=deny&limit=500"))
+            .bearer_auth(&stack.admin.token)
+            .send()
+            .await?;
+        let page: Value = response.json().await?;
+        let named = page["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry["source"].as_str() == Some(guard::SERVICE)
+                    && entry["action"].as_str() == Some("iam.route.authentication")
+                    && entry["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("delegated agent tokens"))
+            });
+        assert!(
+            named,
+            "the trail carries the delegated-agent denial with its reason"
         );
     }
     // iam's own decisions are on the same trail: the guard's

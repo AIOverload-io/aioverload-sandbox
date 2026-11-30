@@ -1293,6 +1293,32 @@ mod tests {
         let response = http.get(format!("{base}/v0/envs")).send().await?;
         assert_eq!(response.status(), 401, "no token means no entry");
 
+        // a delegated agent token: the chain cannot be verified here, so
+        // it is denied fail-closed — the launcher-critical behavior
+        let delegated = authority
+            .issue(aioverload_iam::token::TokenRequest {
+                subject: admin,
+                kind: aioverload_iam::principal::PrincipalKind::Agent,
+                scopes: &["events.sandbox".to_string()],
+                on_behalf_of: Some(aioverload_iam::principal::Actor {
+                    id: admin,
+                    kind: aioverload_iam::principal::PrincipalKind::Human,
+                    delegation_id: Some(Uuid::now_v7()),
+                }),
+                ttl: Duration::from_secs(60),
+            })?
+            .token;
+        let response = http
+            .get(format!("{base}/v0/envs"))
+            .bearer_auth(&delegated)
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            403,
+            "a delegated agent token is denied, not guessed at"
+        );
+
         // bad token: a token from a foreign authority
         let foreign = TokenAuthority::generate()?;
         let forged = foreign
@@ -1314,7 +1340,7 @@ mod tests {
         // the audit trail: the allow, the deny, the undeclared and the
         // authentication failures all landed, in order of decision
         let recorded = sink.0.lock().expect("the recording lock").clone();
-        assert_eq!(recorded.len(), 6, "every decision is audited");
+        assert_eq!(recorded.len(), 7, "every decision is audited");
         let kinds: Vec<&str> = recorded
             .iter()
             .map(|event| match event.kind {
@@ -1323,7 +1349,10 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["allow", "deny", "allow", "deny", "deny", "deny"]);
+        assert_eq!(
+            kinds,
+            ["allow", "deny", "allow", "deny", "deny", "deny", "deny"]
+        );
         assert_eq!(recorded[0].action, "sandbox.envs.list");
         assert!(
             recorded[0]
@@ -1343,6 +1372,18 @@ mod tests {
         assert_eq!(recorded[3].action, "iam.route.undeclared");
         assert_eq!(recorded[0].source, SERVICE);
         assert_eq!(recorded[0].principal_id, Some(admin));
+        // the delegated-agent denial: audited with the fail-closed reason
+        assert_eq!(recorded[5].action, "iam.route.authentication");
+        assert!(
+            recorded[5]
+                .reason
+                .as_deref()
+                .expect("the delegated denial names itself")
+                .contains("delegated agent tokens"),
+            "the denial names the fail-closed rule: {:?}",
+            recorded[5].reason
+        );
+        assert_eq!(recorded[6].action, "iam.route.authentication");
 
         server.abort();
         Ok(())
