@@ -467,7 +467,13 @@ fn env_id(raw: String) -> Result<Uuid, ApiError> {
             "action": "sandbox.envs.create",
             "access": "signed_in",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "new"}},
-            "who": {"roles": [], "self_resource": true}
+            // plan.json: "principals with sandbox.envs.create" — the
+            // closest iam's vocabulary gets is empty conditions: any
+            // authenticated principal may create (owning what it creates).
+            // self_resource must stay false: the create resource id is the
+            // literal "new", so a self condition would render as
+            // `resource.id == principal.id` and never match.
+            "who": {"roles": [], "self_resource": false}
         }))
     )
 )]
@@ -901,7 +907,7 @@ mod tests {
             "action": "sandbox.envs.create",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "literal", "id": "new"}},
             "access": "signed_in",
-            "who": {"roles": [], "self_resource": true}
+            "who": {"roles": [], "self_resource": false}
         }"#;
         let contract: RouteContract = serde_json::from_str(raw).unwrap();
         assert_eq!(contract.action, "sandbox.envs.create");

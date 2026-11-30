@@ -273,7 +273,11 @@ mod tests {
                 id: "all".to_string()
             }
         );
-        assert!(find("sandbox.envs.create").who.self_resource);
+        // any authenticated principal may create — empty conditions, and
+        // never a self condition (the create resource id is the literal
+        // "new", so self would render `resource.id == principal.id`)
+        assert!(!find("sandbox.envs.create").who.self_resource);
+        assert_eq!(find("sandbox.envs.create").who.roles, Vec::<String>::new());
         assert_eq!(
             find("sandbox.envs.list").who.roles,
             vec!["org-admin".to_string()]
