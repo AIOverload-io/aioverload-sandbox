@@ -1,0 +1,754 @@
+//! The real thing: the guarded sandbox against the real iam.
+//!
+//! Postgres and NATS run as real containers (through bollard — the
+//! sandbox's own container path; testcontainers needs an older bollard),
+//! the iam server boots in process exactly the way its own API tests
+//! boot it (migrations, contracts to Cedar, the bootstrap admin, the
+//! audit subscriber), and the sandbox daemon serves its guarded router
+//! over the same bus. Then real tokens decide:
+//!
+//! - the org-admin creates, lists, inspects, execs (a real `uv
+//!   --version` in a real environment), copies files and destroys;
+//! - a plain authenticated principal can create and list toolsets, but
+//!   is denied list/exec/destroy — the admins-only interim of v0;
+//! - an undeclared route grafts to `403`, a missing token to `401`, and
+//!   the public infrastructure routes answer without any token;
+//! - every allow and every deny lands on the audit trail — asserted
+//!   through iam's own `GET /v0/audit`, where its subscriber persisted
+//!   this service's events off the bus.
+//!
+//! No dev bypass exists anywhere; the only way through a route is a
+//! platform token minted by iam's exchange.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+
+use aioverload_sandbox::SandboxClient;
+use aioverload_sandbox::events::EnvEvents;
+use aioverload_sandbox::guard;
+use aioverload_sandbox::http::AppState;
+use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
+use aioverload_sandbox::orchestrator::Orchestrator;
+use aioverload_sandbox::services::ServiceCatalog;
+use aioverload_sandbox::toolsets::ToolsetCatalog;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// Everything a test can fail with.
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// One started container: its engine name and the localhost port
+/// something is published on.
+struct Container {
+    /// The container name, for cleanup.
+    name: String,
+    /// The published port, as text.
+    port: String,
+}
+
+/// Starts one image with one published container port, bound to
+/// 127.0.0.1 on an ephemeral host port (the rootless engine is reached
+/// through published ports, not bridge addresses).
+async fn start_container(
+    docker: &bollard::Docker,
+    name: &str,
+    image: &str,
+    container_port: &str,
+    env: Vec<String>,
+) -> TestResult<Container> {
+    use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+    let mut pull = docker.create_image(
+        Some(
+            bollard::query_parameters::CreateImageOptionsBuilder::default()
+                .from_image(image)
+                .build(),
+        ),
+        None,
+        None,
+    );
+    while let Some(progress) = pull.next().await {
+        progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
+    }
+    docker
+        .create_container(
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(name)
+                    .build(),
+            ),
+            ContainerCreateBody {
+                image: Some(image.into()),
+                env: Some(env),
+                labels: Some(
+                    [(
+                        aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
+                        "false".to_string(),
+                    )]
+                    .into(),
+                ),
+                host_config: Some(HostConfig {
+                    port_bindings: Some(
+                        std::iter::once((
+                            container_port.to_string(),
+                            Some(vec![PortBinding {
+                                host_ip: Some("127.0.0.1".into()),
+                                host_port: None,
+                            }]),
+                        ))
+                        .collect(),
+                    ),
+                    ..HostConfig::default()
+                }),
+                ..ContainerCreateBody::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("creating the {image} container failed: {e}"))?;
+    docker
+        .start_container(name, None)
+        .await
+        .map_err(|e| format!("starting the {image} container failed: {e}"))?;
+    let inspect = docker
+        .inspect_container(name, None)
+        .await
+        .map_err(|e| format!("inspecting the {image} container failed: {e}"))?;
+    let port = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.clone())
+        .and_then(|ports| ports.get(container_port).cloned())
+        .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
+        .and_then(|binding| binding.host_port)
+        .unwrap_or_default();
+    if port.is_empty() {
+        return Err(format!("the {image} container has no published port").into());
+    }
+    Ok(Container {
+        name: name.to_string(),
+        port,
+    })
+}
+
+/// Removes one test container, best effort.
+async fn remove_container(docker: &bollard::Docker, name: &str) {
+    let _ = docker
+        .remove_container(
+            name,
+            Some(
+                bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                    .force(true)
+                    .v(true)
+                    .build(),
+            ),
+        )
+        .await;
+}
+
+/// A platform bearer token with the principal it speaks for.
+struct Token {
+    /// The opaque PASETO token.
+    token: String,
+    /// The principal id.
+    principal_id: Uuid,
+}
+
+/// The whole stack under test: iam over real Postgres and NATS, the
+/// sandbox daemon over the same NATS and the real engine, and the
+/// containers holding it up.
+struct Stack {
+    /// The iam API base URL.
+    iam_base: String,
+    /// The bootstrap admin's token.
+    admin: Token,
+    /// The daemon's base URL.
+    sandbox_base: String,
+    /// The engine client, for container cleanup.
+    docker: bollard::Docker,
+    /// The containers, for cleanup.
+    containers: Vec<Container>,
+    /// The daemon's server task.
+    daemon: tokio::task::JoinHandle<TestResult<()>>,
+    /// The iam server task.
+    iam_server: tokio::task::JoinHandle<TestResult<()>>,
+    /// The environments the test created, for teardown.
+    envs: Vec<Uuid>,
+}
+
+impl Stack {
+    /// Exchanges credentials for a real token through iam's own door.
+    async fn exchange_password(&self, username: &str, password: &str) -> TestResult<Token> {
+        let response = reqwest::Client::new()
+            .post(format!("{}/v0/tokens/exchange", self.iam_base))
+            .json(&json!({ "username": username, "password": password }))
+            .send()
+            .await?;
+        let status = response.status();
+        let body: Value = response.json().await?;
+        if !status.is_success() {
+            return Err(format!("the exchange for `{username}` failed: {status} {body}").into());
+        }
+        Ok(Token {
+            token: body["token"].as_str().expect("the token").to_string(),
+            principal_id: body["principal_id"]
+                .as_str()
+                .expect("the principal id")
+                .parse()?,
+        })
+    }
+
+    /// A sandbox client presenting one token on every call.
+    fn client(&self, token: &Token) -> TestResult<SandboxClient> {
+        SandboxClient::with_bearer_token(&self.sandbox_base, &token.token)
+    }
+
+    /// Destroys the environments the test created and removes the
+    /// containers — the stack leaves nothing behind.
+    async fn teardown(mut self) -> TestResult<()> {
+        // the admin destroys every environment the test created
+        let admin = self.client(&self.admin)?;
+        for env_id in self.envs.drain(..) {
+            let _ = admin.destroy_env(env_id).await;
+        }
+        self.daemon.abort();
+        self.iam_server.abort();
+        for container in &self.containers {
+            remove_container(&self.docker, &container.name).await;
+        }
+        Ok(())
+    }
+}
+
+/// The whole guarded platform: Postgres, NATS, the iam server, the
+/// sandbox daemon — and the matrix of real decisions over real tokens.
+#[tokio::test]
+async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?;
+    let docker = docker
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+
+    // boot, then decide, then tear down — on every path, so a failed
+    // assertion leaves nothing behind on the engine
+    let mut started: Vec<Container> = Vec::new();
+    let boot = boot_stack(&docker, &mut started).await;
+    let mut stack = match boot {
+        Ok(stack) => stack,
+        Err(error) => {
+            for container in &started {
+                remove_container(&docker, &container.name).await;
+            }
+            return Err(error);
+        }
+    };
+    let decided = scenario(&mut stack).await;
+    let torn_down = stack.teardown().await;
+    decided?;
+    torn_down?;
+    Ok(())
+}
+
+/// Boots the whole stack: Postgres and NATS as real containers, the iam
+/// server in process over them, the guarded sandbox daemon over the same
+/// bus — every started container is pushed into `started`, so a boot
+/// failure lets the caller clean up.
+async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> TestResult<Stack> {
+    let run = std::process::id();
+    let postgres = start_container(
+        docker,
+        &format!("sandbox-guard-pg-{run}"),
+        "postgres:16-alpine",
+        "5432/tcp",
+        vec!["POSTGRES_PASSWORD=postgres".into()],
+    )
+    .await?;
+    started.push(postgres);
+    let nats = start_container(
+        docker,
+        &format!("sandbox-guard-nats-{run}"),
+        "nats:2.12.4",
+        "4222/tcp",
+        vec![],
+    )
+    .await?;
+    started.push(nats);
+    let db_url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        started[0].port
+    );
+    let nats_url = format!("nats://127.0.0.1:{}", started[1].port);
+
+    // --- the iam server, exactly the way its own api tests boot it -----
+    use aioverload_iam_server::policy_gen;
+    use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
+
+    let pool = {
+        // the rootless port driver accepts connections before Postgres
+        // is ready, so connect with retries
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match aioverload_iam_server::db::connect(&db_url).await {
+                Ok(pool) => break pool,
+                Err(_not_ready_yet) if attempt < 30 => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => {
+                    return Err(format!("connecting to the test Postgres failed: {e}").into());
+                }
+            }
+        }
+    };
+    aioverload_iam_server::db::migrate(&pool).await?;
+    let store = aioverload_iam_server::db::Store::new(pool);
+
+    // the platform signing pair: the iam service gets both halves, the
+    // sandbox gets only the public one — the deployment ceremony
+    let authority = aioverload_iam::TokenAuthority::generate()?;
+    let (signing_secret, signing_public) = authority.to_config();
+
+    let mut config = Config::default();
+    config.db.url = db_url.clone();
+    config.token.ttl_seconds = 900;
+    config.token.signing_key = Some(signing_secret);
+    config.token.signing_public_key = Some(signing_public.clone());
+    config.policy.reload_seconds = 3600;
+    config.exchange.rate_limit_per_minute = 100;
+    config.nats.url = Some(nats_url.clone());
+    config.validate()?;
+
+    let publisher = aioverload_iam::audit::AuditPublisher::new(
+        aioverload_events::EventBus::connect(nats_url.as_str()).await?,
+        SERVICE_NAME,
+    );
+    let tokens = Arc::new(authority);
+    let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
+    let state = Arc::new(IamState::new(
+        config,
+        store.pool().clone(),
+        tokens,
+        policies,
+        audit,
+    ));
+
+    // contracts -> Cedar schema + policies -> Postgres -> the store
+    let contracts = aioverload_iam_server::openapi::contracts()?;
+    let generated = policy_gen::generate(&contracts)?;
+    policy_gen::sync_to_store(&state.store, &generated).await?;
+    aioverload_iam_server::reload_policies(&state).await?;
+
+    // the day-one bootstrap admin, the way the binary does it
+    let admin_password = "guard-test-admin".to_string();
+    if !state.store.has_org_admin().await? {
+        let hash = state.hasher.hash(&admin_password)?;
+        let id = Uuid::now_v7();
+        state
+            .store
+            .create_principal(id, "human", "admin", false, Some(&hash), None)
+            .await?;
+        state
+            .store
+            .grant_roles(id, &["org-admin".to_string()])
+            .await?;
+    }
+    // iam persists every OTHER service's audit events off the bus —
+    // this service's decisions land on iam's queryable trail through it
+    aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let iam_addr = iam_listener.local_addr()?;
+    let iam_server = tokio::spawn(async move {
+        axum::serve(
+            iam_listener,
+            iam_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("the iam server failed: {e}"))?;
+        Ok(())
+    });
+    let iam_base = format!("http://{iam_addr}");
+
+    // --- the sandbox daemon, the guarded router over the same bus -----
+    let bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
+    let events = EnvEvents::connected(bus.clone());
+    let orchestrator = Orchestrator::connect(
+        ToolsetCatalog::with_extras(Vec::new())?,
+        ServiceCatalog::with_extras(Vec::new())?,
+    )
+    .await?;
+
+    let (schema, policies) = guard::committed_cedar()?;
+    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    policy_store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
+        aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
+    );
+    let guard_state = Arc::new(guard::GuardState::new(
+        aioverload_sandbox::openapi::contracts()?,
+        guard::TokenVerifier::from_public_key_b64(&signing_public)?,
+        guard::IamPrincipalSource::new(&iam_base)?,
+        authorizer,
+        audit,
+        guard::public_routes(),
+    ));
+
+    // the undeclared graft: mounted on the guarded router, denied by the
+    // guard before any handler logic — the anti-bypass proof
+    let graft = axum::Router::<Arc<AppState>>::new()
+        .route("/v0/undeclared", axum::routing::get(|| async { "never" }));
+    let app_state = Arc::new(AppState::new(orchestrator.clone(), events));
+    let sandbox_router = aioverload_sandbox::http::router_with_extra(app_state, guard_state, graft);
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let daemon_addr = daemon_listener.local_addr()?;
+    let daemon = tokio::spawn(async move {
+        axum::serve(
+            daemon_listener,
+            sandbox_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("the sandbox daemon failed: {e}"))?;
+        Ok(())
+    });
+    let sandbox_base = format!("http://{daemon_addr}");
+
+    let mut stack = Stack {
+        iam_base: iam_base.clone(),
+        admin: Token {
+            token: String::new(),
+            principal_id: Uuid::nil(),
+        },
+        sandbox_base: sandbox_base.clone(),
+        docker: docker.clone(),
+        containers: std::mem::take(started),
+        daemon,
+        iam_server,
+        envs: Vec::new(),
+    };
+    stack.admin = stack.exchange_password("admin", &admin_password).await?;
+    Ok(stack)
+}
+
+/// The matrix of real decisions over real tokens, with every allow and
+/// deny asserted on the audit trail.
+async fn scenario(stack: &mut Stack) -> TestResult<()> {
+    let iam_base = stack.iam_base.clone();
+    let sandbox_base = stack.sandbox_base.clone();
+
+    // the plain principal: created by the admin, signs in, holds no roles
+    let plain_password = "guard-test-alice".to_string();
+    let create = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/principals"))
+        .bearer_auth(&stack.admin.token)
+        .json(&json!({
+            "kind": "human",
+            "name": "alice",
+            "password": plain_password,
+            "roles": [],
+            "scopes": [],
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        create.status(),
+        201,
+        "the admin creates the plain principal: {}",
+        create.text().await?
+    );
+    let created: Value = create.json().await?;
+    let _plain_id: Uuid = created["id"].as_str().expect("the id").parse()?;
+    let plain = stack.exchange_password("alice", &plain_password).await?;
+
+    // --- the matrix, over real tokens ---------------------------------
+    let admin_client = stack.client(&stack.admin)?;
+    let plain_client = stack.client(&plain)?;
+
+    // public infrastructure answers without any token
+    let anonymous = SandboxClient::new(&sandbox_base)?;
+    let doc = anonymous
+        .http()
+        .get(format!("{sandbox_base}/openapi.json"))
+        .send()
+        .await?;
+    assert_eq!(doc.status(), 200, "the OpenAPI document is public");
+    let health = anonymous
+        .http()
+        .get(format!("{sandbox_base}/healthz"))
+        .send()
+        .await?;
+    assert_eq!(health.status(), 200, "the health probe is public");
+    // ...and every declared route refuses an unauthenticated call
+    let response = anonymous
+        .http()
+        .get(format!("{sandbox_base}/v0/envs"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401, "no token means no entry");
+
+    // the org-admin: create, list, inspect, exec, files, destroy
+    let manifest = Manifest {
+        name: "guard-matrix".into(),
+        owner: "integration-test".into(),
+        toolsets: vec!["python-uv".into()],
+        services: vec![],
+        limits: ResourceLimits::default(),
+        network: NetworkPolicy::default(),
+    };
+    let record = admin_client.create_env(&manifest).await?;
+    stack.envs.push(record.env_id);
+
+    let listed = admin_client.list_envs().await?;
+    assert!(
+        listed.iter().any(|env| env.env_id == record.env_id),
+        "the admin sees the environment in the list"
+    );
+    let inspected = admin_client.get_env(record.env_id).await?;
+    assert_eq!(inspected.env_id, record.env_id);
+
+    // a real command in a real environment
+    let outcome = admin_client
+        .exec(record.env_id, vec!["uv".into(), "--version".into()])
+        .await?;
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "uv runs inside the guarded environment: {:?}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+
+    // files in and out
+    admin_client
+        .copy_in(
+            record.env_id,
+            vec![aioverload_sandbox::http::FilePayload {
+                path: "notes/hello.txt".into(),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(b"guarded"),
+            }],
+        )
+        .await?;
+    let files = admin_client
+        .copy_out(record.env_id, vec!["notes/hello.txt".into()])
+        .await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&files[0].content_base64)
+            .expect("the payload decodes"),
+        b"guarded"
+    );
+
+    // an invalid manifest is rejected cleanly after the allow: the error
+    // names the problem and nothing is created
+    let mut broken = manifest.clone();
+    broken.name = "Bad_Name".into();
+    let response = admin_client
+        .http()
+        .post(format!("{sandbox_base}/v0/envs"))
+        .json(&broken)
+        .send()
+        .await?;
+    assert!(
+        !response.status().is_success(),
+        "a bad manifest is rejected: {}",
+        response.status()
+    );
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("the error message")
+            .contains("Bad_Name"),
+        "the rejection names the problem: {body}"
+    );
+    let listed = admin_client.list_envs().await?;
+    assert!(
+        listed.iter().all(|env| env.name != "Bad_Name"),
+        "the rejected manifest created nothing"
+    );
+
+    // the plain principal: create and toolsets are any-authenticated
+    let plain_manifest = Manifest {
+        name: "guard-plain".into(),
+        owner: "integration-test".into(),
+        toolsets: vec!["shell".into()],
+        services: vec![],
+        limits: ResourceLimits::default(),
+        network: NetworkPolicy::default(),
+    };
+    let plain_record = plain_client.create_env(&plain_manifest).await?;
+    stack.envs.push(plain_record.env_id);
+    let toolsets = plain_client.toolsets().await?;
+    assert!(!toolsets.is_empty(), "the plain principal lists toolsets");
+
+    // ...but list/inspect/exec/destroy are the admins-only interim
+    for denied in [
+        "GET /v0/envs",
+        "GET /v0/envs/{id}",
+        "POST /v0/envs/{id}/exec",
+        "DELETE /v0/envs/{id}",
+    ] {
+        let response = match denied {
+            "GET /v0/envs" => {
+                plain_client
+                    .http()
+                    .get(format!("{sandbox_base}/v0/envs"))
+                    .send()
+                    .await?
+            }
+            "GET /v0/envs/{id}" => {
+                plain_client
+                    .http()
+                    .get(format!("{sandbox_base}/v0/envs/{}", plain_record.env_id))
+                    .send()
+                    .await?
+            }
+            "POST /v0/envs/{id}/exec" => {
+                plain_client
+                    .http()
+                    .post(format!(
+                        "{sandbox_base}/v0/envs/{}/exec",
+                        plain_record.env_id
+                    ))
+                    .json(&aioverload_sandbox::http::ExecRequest {
+                        cmd: vec!["true".into()],
+                        working_dir: None,
+                    })
+                    .send()
+                    .await?
+            }
+            _ => {
+                plain_client
+                    .http()
+                    .delete(format!("{sandbox_base}/v0/envs/{}", plain_record.env_id))
+                    .send()
+                    .await?
+            }
+        };
+        assert_eq!(
+            response.status(),
+            403,
+            "{denied} denies the plain principal: {}",
+            response.text().await?
+        );
+    }
+
+    // the undeclared graft denies even the org-admin
+    let response = admin_client
+        .http()
+        .get(format!("{sandbox_base}/v0/undeclared"))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "an undeclared route is denied no matter where it was mounted"
+    );
+
+    // a foreign token: signed by another authority, refused at the door
+    let foreign_authority = aioverload_iam::TokenAuthority::generate()?;
+    let foreign = foreign_authority
+        .issue(aioverload_iam::token::TokenRequest {
+            subject: stack.admin.principal_id,
+            kind: aioverload_iam::principal::PrincipalKind::Human,
+            scopes: &[],
+            on_behalf_of: None,
+            ttl: Duration::from_secs(60),
+        })?
+        .token;
+    let response = reqwest::Client::new()
+        .get(format!("{sandbox_base}/v0/envs"))
+        .bearer_auth(&foreign)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401, "a foreign token fails verification");
+
+    // --- the audit trail, through iam's own query ---------------------
+    // iam's subscriber persists this service's events off the bus; the
+    // trail must show the allows and the denies with their actions
+    let mut trail = Vec::new();
+    for attempt in 0..20 {
+        trail.clear();
+        for kind in ["allow", "deny"] {
+            let response = reqwest::Client::new()
+                .get(format!("{iam_base}/v0/audit?kind={kind}&limit=500"))
+                .bearer_auth(&stack.admin.token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), 200, "the admin may query the trail");
+            let page: Value = response.json().await?;
+            for entry in page["entries"].as_array().into_iter().flatten() {
+                trail.push((
+                    kind.to_string(),
+                    entry["action"].as_str().unwrap_or_default().to_string(),
+                    entry["source"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+        }
+        let sandbox_events = trail
+            .iter()
+            .filter(|(_, _, source)| source == guard::SERVICE)
+            .count();
+        if sandbox_events >= 12 || attempt == 19 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let sandbox_allows: Vec<&str> = trail
+        .iter()
+        .filter(|(kind, _, source)| kind == "allow" && source == guard::SERVICE)
+        .map(|(_, action, _)| action.as_str())
+        .collect();
+    let sandbox_denies: Vec<&str> = trail
+        .iter()
+        .filter(|(kind, _, source)| kind == "deny" && source == guard::SERVICE)
+        .map(|(_, action, _)| action.as_str())
+        .collect();
+    for expected in [
+        "sandbox.envs.create",
+        "sandbox.envs.list",
+        "sandbox.envs.read",
+        "sandbox.envs.exec",
+        "sandbox.envs.files",
+        "sandbox.toolsets.list",
+    ] {
+        assert!(
+            sandbox_allows.contains(&expected),
+            "the trail shows the allow for {expected}; got {sandbox_allows:?}"
+        );
+    }
+    for expected in [
+        "sandbox.envs.list",
+        "sandbox.envs.read",
+        "sandbox.envs.exec",
+        "sandbox.envs.destroy",
+        "iam.route.undeclared",
+        "iam.route.authentication",
+    ] {
+        assert!(
+            sandbox_denies.contains(&expected),
+            "the trail shows the deny for {expected}; got {sandbox_denies:?}"
+        );
+    }
+    // iam's own decisions are on the same trail: the guard's
+    // principal reads (the sandbox's freshness calls) are iam allows
+    let iam_principal_reads = trail
+        .iter()
+        .filter(|(kind, action, _)| kind == "allow" && action == "iam.principal.read")
+        .count();
+    assert!(
+        iam_principal_reads > 0,
+        "the sandbox's freshness reads are audited by iam itself"
+    );
+
+    // the admin destroys what the test created, through the API
+    for env_id in stack.envs.clone() {
+        admin_client.destroy_env(env_id).await?;
+    }
+    stack.envs.clear();
+    Ok(())
+}
