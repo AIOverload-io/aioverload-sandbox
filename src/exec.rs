@@ -403,9 +403,9 @@ fn read_tar(archive: &[u8], requested: &str) -> SharedResult<Vec<WorkspaceFile>>
     Ok(files)
 }
 
-/// Validates one workspace-relative path: POSIX, no absolute paths, no `..`,
-/// and rejects paths trying to escape the `.aioverload` bookkeeping from
-/// below (they may be read, nothing more).
+/// Validates one workspace-relative path: relative (no leading `/`),
+/// non-empty, with no empty segments and no `..` — traversal out of the
+/// workspace is refused.
 ///
 /// # Errors
 ///
