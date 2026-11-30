@@ -79,8 +79,8 @@ async fn run(args: Args) -> SharedResult<()> {
         config.guard.dev_bypass = true;
     }
 
-    let toolsets = ToolsetCatalog::with_extras(config.catalogs.toolsets.clone());
-    let services = ServiceCatalog::with_extras(config.catalogs.services.clone());
+    let toolsets = ToolsetCatalog::with_extras(config.catalogs.toolsets.clone())?;
+    let services = ServiceCatalog::with_extras(config.catalogs.services.clone())?;
 
     // every route must declare its action/resource contract before serving
     openapi::check()?;

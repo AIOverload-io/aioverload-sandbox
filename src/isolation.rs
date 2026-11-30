@@ -203,6 +203,47 @@ fn verify_common(config: &HostConfig, expect_tmpfs: &[&str]) -> Result<(), Strin
     Ok(())
 }
 
+/// Validates a catalog entry's container user before it ever reaches a
+/// container configuration: a uid (`"1000"`), a `uid:gid` pair, or a POSIX
+/// username (`[a-z_][a-z0-9_-]*`).
+///
+/// The charset deliberately admits no shell metacharacters, spaces or
+/// quotes. This is a format check only: `"0"` is a valid format — the
+/// envelope check [`verify`] refuses it at plan time.
+///
+/// # Errors
+///
+/// Returns one clear error naming the invalid user and the allowed shapes.
+pub fn validate_catalog_user(user: &str) -> Result<(), String> {
+    let refuse = || {
+        Err(format!(
+            "invalid container user `{user}`: expected a uid, a uid:gid pair, or a POSIX username"
+        ))
+    };
+    if user.is_empty() {
+        return refuse();
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let username = |s: &str| {
+        let mut chars = s.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    };
+    match user.split_once(':') {
+        Some((owner, group)) => {
+            if !((digits(owner) || username(owner)) && (digits(group) || username(group))) {
+                return refuse();
+            }
+        }
+        None => {
+            if !(digits(user) || username(user)) {
+                return refuse();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The labels every resource of an environment carries.
 ///
 /// # Errors

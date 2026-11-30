@@ -160,17 +160,23 @@ impl ToolsetCatalog {
 
     /// Built-ins plus configured entries, merged by id — a configured entry
     /// replaces the built-in with the same id, everything else appends.
-    #[must_use]
-    pub fn with_extras(extras: Vec<ToolsetEntry>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an entry's container user is not a uid,
+    /// uid:gid pair, or POSIX username —
+    /// [`crate::isolation::validate_catalog_user`].
+    pub fn with_extras(extras: Vec<ToolsetEntry>) -> crate::SharedResult<Self> {
         let mut entries = Self::builtins().entries;
         for extra in extras {
+            crate::isolation::validate_catalog_user(&extra.user)?;
             if let Some(existing) = entries.iter_mut().find(|e| e.id == extra.id) {
                 *existing = extra;
             } else {
                 entries.push(extra);
             }
         }
-        ToolsetCatalog { entries }
+        Ok(ToolsetCatalog { entries })
     }
 
     /// Every entry, in catalog order.
@@ -258,7 +264,7 @@ mod tests {
         override_node.id = "node".into();
         override_node.image = "node:23.0.0-slim".into();
 
-        let catalog = ToolsetCatalog::with_extras(vec![custom, override_node]);
+        let catalog = ToolsetCatalog::with_extras(vec![custom, override_node]).unwrap();
         assert_eq!(
             catalog.resolve("deno").unwrap().image,
             "denoland/deno:v2.0.0"
@@ -269,6 +275,41 @@ mod tests {
             "the configured entry overrides the built-in by id"
         );
         assert_eq!(catalog.entries().len(), BUILTINS.len() + 1);
+    }
+
+    #[test]
+    fn catalog_entries_with_invalid_users_are_refused_at_load() {
+        for user in ["", "bad user", "root; evil", "1000:0:1", "UPPER", "`id`"] {
+            let mut entry = SHELL.to_entry();
+            entry.id = "custom".into();
+            entry.user = user.into();
+            let err = ToolsetCatalog::with_extras(vec![entry])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid container user"),
+                "the user `{user}` must be refused: {err}"
+            );
+        }
+        // valid shapes load: uid, uid:gid, POSIX username. "0" passes the
+        // FORMAT check on purpose — the envelope refuses it at plan time.
+        for user in ["1000", "1000:1000", "app_user", "0"] {
+            let mut entry = SHELL.to_entry();
+            entry.id = "custom".into();
+            entry.user = user.into();
+            assert!(
+                ToolsetCatalog::with_extras(vec![entry]).is_ok(),
+                "the user `{user}` is a valid format"
+            );
+        }
+    }
+
+    #[test]
+    fn every_builtin_user_passes_validation() {
+        for entry in ToolsetCatalog::builtins().entries() {
+            crate::isolation::validate_catalog_user(&entry.user)
+                .unwrap_or_else(|e| panic!("builtin `{}`: {e}", entry.id));
+        }
     }
 
     #[test]

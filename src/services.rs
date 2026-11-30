@@ -357,17 +357,23 @@ impl ServiceCatalog {
     }
 
     /// Built-ins plus configured entries, merged by id.
-    #[must_use]
-    pub fn with_extras(extras: Vec<ServiceEntry>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an entry's container user is not a uid,
+    /// uid:gid pair, or POSIX username —
+    /// [`crate::isolation::validate_catalog_user`].
+    pub fn with_extras(extras: Vec<ServiceEntry>) -> crate::SharedResult<Self> {
         let mut entries = Self::builtins().entries;
         for extra in extras {
+            crate::isolation::validate_catalog_user(&extra.user)?;
             if let Some(existing) = entries.iter_mut().find(|e| e.id == extra.id) {
                 *existing = extra;
             } else {
                 entries.push(extra);
             }
         }
-        ServiceCatalog { entries }
+        Ok(ServiceCatalog { entries })
     }
 
     /// Every entry, in catalog order.
@@ -691,7 +697,7 @@ mod tests {
     fn extras_override_and_extend_the_catalog() {
         let mut custom = POSTGRES.to_entry();
         custom.image = "postgres:18.0-alpine".into();
-        let catalog = ServiceCatalog::with_extras(vec![custom]);
+        let catalog = ServiceCatalog::with_extras(vec![custom]).unwrap();
         assert_eq!(
             catalog.resolve("postgres").unwrap().image,
             "postgres:18.0-alpine"
@@ -699,9 +705,28 @@ mod tests {
 
         let mut nats = REDIS.to_entry();
         nats.id = "nats".into();
-        let catalog = ServiceCatalog::with_extras(vec![nats]);
+        let catalog = ServiceCatalog::with_extras(vec![nats]).unwrap();
         assert!(catalog.resolve("nats").is_ok());
         assert_eq!(catalog.entries().len(), BUILTINS.len() + 1);
+    }
+
+    #[test]
+    fn catalog_entries_with_invalid_users_are_refused_at_load() {
+        let mut entry = REDIS.to_entry();
+        entry.id = "custom".into();
+        entry.user = "bad user".into();
+        let err = ServiceCatalog::with_extras(vec![entry])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid container user"), "{err}");
+    }
+
+    #[test]
+    fn every_builtin_user_passes_validation() {
+        for entry in ServiceCatalog::builtins().entries() {
+            crate::isolation::validate_catalog_user(&entry.user)
+                .unwrap_or_else(|e| panic!("builtin `{}`: {e}", entry.id));
+        }
     }
 
     #[test]

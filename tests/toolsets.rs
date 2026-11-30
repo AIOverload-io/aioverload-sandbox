@@ -223,7 +223,7 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
     let mut shell = aioverload_sandbox::toolsets::SHELL.to_entry();
     shell.setup_commands = vec!["echo ready > /workspace/setup-ran.txt".into()];
     let orchestrator = Orchestrator::connect(
-        ToolsetCatalog::with_extras(vec![shell]),
+        ToolsetCatalog::with_extras(vec![shell]).unwrap(),
         ServiceCatalog::builtins(),
     )
     .await?;
@@ -251,7 +251,7 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
     broken.id = "broken".into();
     broken.setup_commands = vec!["exit 7".into()];
     let orchestrator = Orchestrator::connect(
-        ToolsetCatalog::with_extras(vec![broken]),
+        ToolsetCatalog::with_extras(vec![broken]).unwrap(),
         ServiceCatalog::builtins(),
     )
     .await?;

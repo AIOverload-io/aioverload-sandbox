@@ -91,6 +91,15 @@ use crate::toolsets::ToolsetCatalog;
 pub const BOOTSTRAP_IMAGE: &str = "busybox:1.37.0";
 /// Where the workspace volume is mounted in every toolset container.
 pub const WORKSPACE_PATH: &str = "/workspace";
+/// The bootstrap script — a source constant targeting [`WORKSPACE_PATH`].
+/// The toolset user is passed as the positional argument `$1`
+/// (`sh -c script name arg...`), so no catalog-provided string is ever
+/// interpolated into what the shell runs; together with the user
+/// validation at catalog load ([`crate::isolation::validate_catalog_user`])
+/// there is no path from config data to shell metacharacters. The chmod
+/// must run before the chown: after the chown the bootstrap no longer owns
+/// the workspace and its CAP_FOWNER is dropped.
+const BOOTSTRAP_SCRIPT: &str = "chmod 1777 /workspace && chown -R \"$1\":\"$1\" /workspace";
 /// Directory inside the workspace where connection info lands.
 pub const INFO_DIR: &str = ".aioverload";
 /// Name of the connection-info JSON file inside [`INFO_DIR`].
@@ -376,9 +385,13 @@ impl Orchestrator {
             cmd: vec![
                 "sh".into(),
                 "-c".into(),
-                format!(
-                    "chmod 1777 {WORKSPACE_PATH} && chown -R {primary_user}:{primary_user} {WORKSPACE_PATH}"
-                ),
+                BOOTSTRAP_SCRIPT.into(),
+                // `$0` — a name for the shell's error messages
+                "bootstrap".into(),
+                // the toolset user rides in as the positional argument `$1`,
+                // never interpolated into the script text: no catalog string
+                // can alter what the bootstrap runs
+                primary_user.clone(),
             ],
             working_dir: None,
             host_config: bootstrap_host_config(&manifest.limits, &workspace_volume),
@@ -1716,12 +1729,33 @@ mod tests {
     }
 
     #[test]
+    fn the_bootstrap_takes_the_toolset_user_as_an_argument_never_as_script() {
+        let mut weird = crate::toolsets::SHELL.to_entry();
+        weird.id = "weird".into();
+        weird.user = "u_1x".into();
+        let orchestrator = orchestrator_with(
+            ToolsetCatalog::with_extras(vec![weird]).unwrap(),
+            ServiceCatalog::builtins(),
+        );
+        let plan = orchestrator.plan_env(&manifest(&["weird"], &[])).unwrap();
+        assert_eq!(
+            plan.bootstrap.cmd,
+            vec!["sh", "-c", BOOTSTRAP_SCRIPT, "bootstrap", "u_1x"],
+            "the user must ride in as the positional argument $1"
+        );
+        // the script text is a source constant: no catalog string can
+        // alter what the shell runs
+        assert!(!BOOTSTRAP_SCRIPT.contains("u_1x"));
+        assert!(BOOTSTRAP_SCRIPT.contains(WORKSPACE_PATH));
+    }
+
+    #[test]
     fn a_catalog_toolset_running_as_root_is_refused_at_plan_time() {
         let mut root_shell = crate::toolsets::SHELL.to_entry();
         root_shell.id = "root-shell".into();
         root_shell.user = "0".into();
         let orchestrator = orchestrator_with(
-            ToolsetCatalog::with_extras(vec![root_shell]),
+            ToolsetCatalog::with_extras(vec![root_shell]).unwrap(),
             ServiceCatalog::builtins(),
         );
         let err = orchestrator
@@ -1740,7 +1774,7 @@ mod tests {
         root_pg.user = "0".into();
         let orchestrator = orchestrator_with(
             ToolsetCatalog::builtins(),
-            ServiceCatalog::with_extras(vec![root_pg]),
+            ServiceCatalog::with_extras(vec![root_pg]).unwrap(),
         );
         let err = orchestrator
             .plan_env(&manifest(&["shell"], &["root-pg"]))
@@ -1820,7 +1854,7 @@ mod tests {
         custom.setup_commands = vec!["echo ready > /workspace/setup-ran.txt".into()];
         let orchestrator = Orchestrator {
             docker: orchestrator().docker,
-            toolsets: ToolsetCatalog::with_extras(vec![custom]),
+            toolsets: ToolsetCatalog::with_extras(vec![custom]).unwrap(),
             services: ServiceCatalog::builtins(),
             exec: ExecRunner::new(orchestrator().docker),
         };
