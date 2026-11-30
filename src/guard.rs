@@ -39,12 +39,35 @@
 //! audited is withdrawn. The integration test proves the observable
 //! behavior against the real iam server over real tokens.
 //!
-//! One interim fail-closed rule: **delegated agent tokens are denied.**
-//! iam exposes no delegation-read route, so the sandbox cannot verify a
-//! delegation's revocation or expiry the way iam's own guard does
-//! through its store; a chain that cannot be verified is denied, never
-//! guessed at. The delegation round lifts this together with the
-//! ownership-attribute provider.
+//! **Delegated agent tokens pass — through a verified chain.** iam's
+//! introspection route (`GET /v0/delegations/{id}`, ADR-0012) lets the
+//! sandbox verify a delegation the way iam's own guard does through its
+//! store: [`IamDelegationSource`] reads the record per request with the
+//! caller's own token, and the guard checks the whole chain — the
+//! delegation exists, is unrevoked and unexpired, the token's agent and
+//! delegator match the record, and the token's scopes are a subset of
+//! the delegation's. Any failure denies, audited with the reason
+//! naming it.
+//!
+//! **How a valid agent then exercises the delegator's authority**
+//! (the launcher's core flow): the decision principal is the
+//! **delegator** — evaluate-on-behalf-of. An agent acts on behalf of a
+//! principal with a strictly smaller subset of its authority, so the
+//! Cedar evaluation anchors on the delegator (owner clauses name
+//! owners, and the delegator is who the agent acts for), with the
+//! delegator's **roles stripped** (roles are not delegated — no admin
+//! escalation through a chain) and the **delegation's fresh scopes**
+//! on the principal (the record is the source of truth over the
+//! token's claims, mirroring iam's own guard). The acting agent's
+//! identity is never lost: the audit events name the token's subject —
+//! the agent — as the principal, the delegator as the actor, and the
+//! delegation record id, and the handler receives the substituted
+//! principal, so an environment created by an agent is owned by its
+//! delegator. iam's own guard keeps the agent as the Cedar principal,
+//! which works there because both parties are owners of a delegation
+//! resource; an environment's owner is its creator alone, so the
+//! substitution is what makes ownership reachable for delegated
+//! agents within the committed policy vocabulary.
 //!
 //! [`RouteRegistry`]: aioverload_iam::guard::RouteRegistry
 //! [`Authorizer`]: aioverload_iam::authorizer::Authorizer
@@ -72,11 +95,18 @@ pub struct GuardState {
     /// The per-request principal loader, reading iam with the caller's
     /// token.
     principals: IamPrincipalSource,
+    /// The per-request delegation loader, reading iam's introspection
+    /// route with the caller's own token — the chain verification.
+    delegations: IamDelegationSource,
     /// The Cedar decision engine over the committed baseline.
     authorizer: Arc<aioverload_iam::authorizer::Authorizer>,
     /// The audit sink: the platform bus publisher, whose events iam's
     /// subscriber persists into the queryable trail.
     audit: Arc<dyn aioverload_iam::audit::AuditSink>,
+    /// The resource attribute resolver of the owning service, when this
+    /// composition guards owner routes. `None` denies every `who.owner`
+    /// contract — fail closed (ADR-0012).
+    attributes: Option<Arc<dyn aioverload_iam::resource::AttributeResolver>>,
     /// Infrastructure routes reachable without a contract, e.g.
     /// `("GET", "/openapi.json")`. Everything else denies.
     public: Vec<(String, String)>,
@@ -89,6 +119,7 @@ impl GuardState {
         contracts: Vec<aioverload_iam::guard::RouteContract>,
         tokens: TokenVerifier,
         principals: IamPrincipalSource,
+        delegations: IamDelegationSource,
         authorizer: Arc<aioverload_iam::authorizer::Authorizer>,
         audit: Arc<dyn aioverload_iam::audit::AuditSink>,
         public: Vec<(String, String)>,
@@ -97,10 +128,24 @@ impl GuardState {
             registry: aioverload_iam::guard::RouteRegistry::from_contracts(contracts),
             tokens,
             principals,
+            delegations,
             authorizer,
             audit,
+            attributes: None,
             public,
         }
+    }
+
+    /// Registers the resource attribute resolver of the owning service —
+    /// the composition step owner-gated routes need (ADR-0012). Without
+    /// it every `who.owner` contract denies: fail closed.
+    #[must_use]
+    pub fn attributes(
+        mut self,
+        attributes: Option<Arc<dyn aioverload_iam::resource::AttributeResolver>>,
+    ) -> Self {
+        self.attributes = attributes;
+        self
     }
 
     /// The registry of declared contracts.
@@ -117,10 +162,10 @@ impl GuardState {
     }
 
     /// The full guard decision for one request, extracted for tests —
-    /// iam's `Guard::decide`, with the delegation chain replaced by the
-    /// fail-closed agent rule (iam's own guard verifies delegations
-    /// through its store; no foreign service can, so a delegated token is
-    /// denied instead of guessed at).
+    /// iam's `Guard::decide` mirrored decision for decision, with the
+    /// chain verified through iam's introspection route instead of a
+    /// store, and the owner attributes resolved from this service's
+    /// own data.
     async fn decide(
         &self,
         method: &str,
@@ -147,38 +192,171 @@ impl GuardState {
             return GuardDecision::BadToken;
         };
 
-        // Fail closed on delegated agents: the delegation chain cannot be
-        // verified without iam's store, so a delegated token is denied —
-        // never guessed at. The delegation round lifts this together with
-        // the ownership-attribute provider.
-        if claims
-            .on_behalf_of
-            .as_ref()
-            .is_some_and(|actor| actor.delegation_id.is_some())
-        {
-            return GuardDecision::DelegatedAgent;
-        }
+        // Agents act through a delegation; a chain that cannot even be
+        // looked up is denied before anything else — never guessed at.
+        let chain = match &claims.on_behalf_of {
+            None if claims.kind == aioverload_iam::principal::PrincipalKind::Agent => {
+                return GuardDecision::Denied {
+                    principal_id: Some(claims.subject),
+                    action: contract.action.to_string(),
+                    resource: resource_name(contract, uri, claims.subject),
+                    reason: "an agent always acts through a delegation; the token names none"
+                        .to_string(),
+                    context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                };
+            }
+            Some(actor) if actor.delegation_id.is_none() => {
+                return GuardDecision::Denied {
+                    principal_id: Some(claims.subject),
+                    action: contract.action.to_string(),
+                    resource: resource_name(contract, uri, claims.subject),
+                    reason:
+                        "the token names an actor without a delegation record id — the chain cannot be verified"
+                            .to_string(),
+                    context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                };
+            }
+            Some(actor) => actor
+                .delegation_id
+                .map(|delegation_id| (actor.clone(), delegation_id)),
+            None => None,
+        };
 
         let Ok(record) = self.principals.load(claims.subject, &token).await else {
-            return GuardDecision::SourceError;
+            return GuardDecision::SourceError {
+                action: contract.action.to_string(),
+                reason: "the principal read from the iam API failed; the guard fails closed"
+                    .to_string(),
+            };
         };
         let Some(record) = record else {
             return GuardDecision::UnknownPrincipal(claims.subject);
         };
 
-        let principal = aioverload_iam::principal::Principal {
-            id: record.id,
-            kind: record.kind,
-            name: record.name,
-            roles: record.roles.iter().cloned().collect(),
-            scopes: record.scopes.iter().cloned().collect(),
-            on_behalf_of: claims.on_behalf_of,
-            disabled: record.disabled,
+        // The delegation chain: verify it against iam's fresh record,
+        // then exercise the delegator's authority — never the agent's
+        // own (an agent holds no roles), and never more than the
+        // delegation grants.
+        let principal = match chain {
+            None => aioverload_iam::principal::Principal {
+                id: record.id,
+                kind: record.kind,
+                name: record.name,
+                roles: record.roles.iter().cloned().collect(),
+                scopes: record.scopes.iter().cloned().collect(),
+                on_behalf_of: None,
+                disabled: record.disabled,
+            },
+            Some((actor, delegation_id)) => {
+                let delegation = match self.delegations.load(delegation_id, &token).await {
+                    Ok(Some(delegation)) => delegation,
+                    Ok(None) => {
+                        return GuardDecision::Denied {
+                            principal_id: Some(claims.subject),
+                            action: contract.action.to_string(),
+                            resource: resource_name(contract, uri, claims.subject),
+                            reason: "the delegation no longer exists".to_string(),
+                            context: early_context(
+                                claims.on_behalf_of.clone(),
+                                remote,
+                                method,
+                                path,
+                            ),
+                        };
+                    }
+                    Err(error) => {
+                        return GuardDecision::SourceError {
+                            action: contract.action.to_string(),
+                            reason: error.to_string(),
+                        };
+                    }
+                };
+                if delegation.revoked {
+                    return GuardDecision::Denied {
+                        principal_id: Some(claims.subject),
+                        action: contract.action.to_string(),
+                        resource: resource_name(contract, uri, claims.subject),
+                        reason: "the delegation was revoked".to_string(),
+                        context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                    };
+                }
+                if delegation.expires_at <= chrono::Utc::now() {
+                    return GuardDecision::Denied {
+                        principal_id: Some(claims.subject),
+                        action: contract.action.to_string(),
+                        resource: resource_name(contract, uri, claims.subject),
+                        reason: "the delegation expired".to_string(),
+                        context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                    };
+                }
+                if delegation.agent_id != claims.subject {
+                    return GuardDecision::Denied {
+                        principal_id: Some(claims.subject),
+                        action: contract.action.to_string(),
+                        resource: resource_name(contract, uri, claims.subject),
+                        reason:
+                            "the token's agent does not match its delegation — the chain is broken"
+                                .to_string(),
+                        context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                    };
+                }
+                if delegation.delegator_id != actor.id {
+                    return GuardDecision::Denied {
+                        principal_id: Some(claims.subject),
+                        action: contract.action.to_string(),
+                        resource: resource_name(contract, uri, claims.subject),
+                        reason:
+                            "the token's delegator does not match its delegation — the chain is broken"
+                                .to_string(),
+                        context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                    };
+                }
+                if !claims
+                    .scopes
+                    .iter()
+                    .all(|scope| delegation.scopes.contains(scope))
+                {
+                    return GuardDecision::Denied {
+                        principal_id: Some(claims.subject),
+                        action: contract.action.to_string(),
+                        resource: resource_name(contract, uri, claims.subject),
+                        reason: "the token's scopes exceed its delegation".to_string(),
+                        context: early_context(claims.on_behalf_of.clone(), remote, method, path),
+                    };
+                }
+                // Evaluate on behalf of: the delegator is the authority
+                // being exercised, so the decision anchors on the
+                // delegator — owner clauses name owners, and the agent
+                // acts for the delegator, not for itself. Roles are
+                // never delegated (they are stripped, so a delegation
+                // cannot carry org-admin through), and the delegation's
+                // fresh scopes ride the principal (the record is the
+                // source of truth over the token's claims).
+                aioverload_iam::principal::Principal {
+                    id: delegation.delegator_id,
+                    kind: actor.kind,
+                    name: record.name,
+                    roles: std::collections::BTreeSet::new(),
+                    scopes: delegation.scopes.iter().cloned().collect(),
+                    on_behalf_of: Some(aioverload_iam::principal::Actor {
+                        id: delegation.delegator_id,
+                        kind: actor.kind,
+                        delegation_id: Some(delegation.delegation_id),
+                    }),
+                    disabled: record.disabled,
+                }
+            }
         };
+        let subject = claims.subject;
         let principal_id = principal.id;
-        let Ok(resource) = resolve_resource(contract, &resolved.path_params, uri, principal_id)
+        let delegation_id = claims.on_behalf_of.as_ref().and_then(|a| a.delegation_id);
+        let Ok(mut resource) = resolve_resource(contract, &resolved.path_params, uri, principal_id)
         else {
-            return GuardDecision::SourceError;
+            return GuardDecision::SourceError {
+                action: contract.action.to_string(),
+                reason: "the route's resource id could not be resolved from the request"
+                    .to_string(),
+            };
         };
         let context = aioverload_iam::authorizer::AuthContext {
             actor: principal.on_behalf_of.clone(),
@@ -188,6 +366,45 @@ impl GuardState {
             method: method.to_string(),
             path: path.to_string(),
         };
+        // Owner-gated contracts resolve the resource's attributes from
+        // the owning service at decision time — never from client
+        // input. Every failure denies; attributes can only grant the
+        // owner arm, never widen beyond it (ADR-0012).
+        if contract.who.owner {
+            match self.attributes.as_ref() {
+                None => {
+                    return GuardDecision::Denied {
+                        principal_id: Some(subject),
+                        action: contract.action.to_string(),
+                        resource: format!("{}::{}", resource.kind, resource.id),
+                        reason:
+                            "the route gates on resource ownership but no attribute resolver is registered"
+                                .to_string(),
+                        context,
+                    };
+                }
+                Some(resolver) => match resolver.resolve(&resource.kind, &resource.id).await {
+                    Ok(Some(attributes)) => resource.attributes = Some(attributes),
+                    Ok(None) => {
+                        return GuardDecision::Denied {
+                            principal_id: Some(subject),
+                            action: contract.action.to_string(),
+                            resource: format!("{}::{}", resource.kind, resource.id),
+                            reason: "the resource is unknown to the attribute resolver".to_string(),
+                            context,
+                        };
+                    }
+                    Err(error) => {
+                        return GuardDecision::SourceError {
+                            action: contract.action.to_string(),
+                            reason: format!(
+                                "the resource attributes could not be resolved: {error}"
+                            ),
+                        };
+                    }
+                },
+            }
+        }
         let decision = self
             .authorizer
             .authorize(&principal, &contract.action, &resource, &context)
@@ -195,6 +412,8 @@ impl GuardState {
         if decision.allowed {
             GuardDecision::Allowed {
                 principal,
+                subject,
+                delegation_id,
                 action: contract.action.to_string(),
                 resource: format!("{}::{}", resource.kind, resource.id),
                 reason: decision.reason,
@@ -202,7 +421,7 @@ impl GuardState {
             }
         } else {
             GuardDecision::Denied {
-                principal_id: Some(principal_id),
+                principal_id: Some(subject),
                 action: contract.action.to_string(),
                 resource: format!("{}::{}", resource.kind, resource.id),
                 reason: decision.reason,
@@ -224,12 +443,17 @@ enum GuardDecision {
     NoToken,
     /// The token failed verification.
     BadToken,
-    /// The token speaks for a delegated agent; unverifiable, denied.
-    DelegatedAgent,
     /// The token's subject matches no principal iam knows.
     UnknownPrincipal(Uuid),
-    /// The principal source failed; fail closed.
-    SourceError,
+    /// A data source the decision needed failed — the principal source,
+    /// the delegation introspection, the resource attribute resolver.
+    /// Fail closed; the action names what was being attempted.
+    SourceError {
+        /// The action that was being attempted.
+        action: String,
+        /// Why the source failed.
+        reason: String,
+    },
     /// Cedar (or the guard) denied.
     Denied {
         /// The principal, when known.
@@ -245,8 +469,15 @@ enum GuardDecision {
     },
     /// Cedar allowed; the principal travels on to the handler.
     Allowed {
-        /// The enriched principal.
+        /// The enriched principal the decision evaluated — for a
+        /// delegated agent, the substituted delegator principal.
         principal: aioverload_iam::principal::Principal,
+        /// The token's subject: the principal that presented the
+        /// credential (the agent, for a delegated token) — audit
+        /// attribution never follows the substitution.
+        subject: Uuid,
+        /// The delegation record id, for a delegated token.
+        delegation_id: Option<Uuid>,
         /// The action.
         action: String,
         /// The resource as `Type::id`.
@@ -256,6 +487,37 @@ enum GuardDecision {
         /// The context.
         context: aioverload_iam::authorizer::AuthContext,
     },
+}
+
+/// The audit resource name for early denials, before a resource
+/// resolves — iam's own `resource_name`, mirrored.
+fn resource_name(
+    contract: &aioverload_iam::guard::RouteContract,
+    uri: &axum::http::Uri,
+    caller: Uuid,
+) -> String {
+    match resolve_resource(contract, &std::collections::BTreeMap::new(), uri, caller) {
+        Ok(resource) => format!("{}::{}", resource.kind, resource.id),
+        Err(_) => contract.route_name(),
+    }
+}
+
+/// The context for early denials (before any principal loads) — iam's
+/// shape, with the on-behalf-of actor the token named, when it did.
+fn early_context(
+    actor: Option<aioverload_iam::principal::Actor>,
+    remote: Option<std::net::SocketAddr>,
+    method: &str,
+    path: &str,
+) -> aioverload_iam::authorizer::AuthContext {
+    aioverload_iam::authorizer::AuthContext {
+        actor,
+        source: remote
+            .map(|address| address.to_string())
+            .unwrap_or_default(),
+        method: method.to_string(),
+        path: path.to_string(),
+    }
 }
 
 /// Resolves a contract's resource from the request — the consumer-side
@@ -375,15 +637,6 @@ pub async fn guard_middleware(
                     .with_reason(reason.clone());
                 audit_deny(&guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
             }
-            GuardDecision::DelegatedAgent => {
-                let reason =
-                    "delegated agent tokens are not supported by this service yet".to_string();
-                let event = base(AuditKind::Deny)
-                    .with_action("iam.route.authentication")
-                    .with_resource(format!("{method} {path}"))
-                    .with_reason(reason.clone());
-                audit_deny(&guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
-            }
             GuardDecision::UnknownPrincipal(id) => {
                 let reason = "the token speaks for an unknown principal".to_string();
                 let event = base(AuditKind::Deny)
@@ -393,10 +646,9 @@ pub async fn guard_middleware(
                     .with_reason(reason.clone());
                 audit_deny(&guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
             }
-            GuardDecision::SourceError => {
-                let reason = "the principal source failed; the guard fails closed".to_string();
+            GuardDecision::SourceError { action, reason } => {
                 let event = base(AuditKind::Deny)
-                    .with_action("iam.route.authentication")
+                    .with_action(action)
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
                 audit_deny(
@@ -423,18 +675,24 @@ pub async fn guard_middleware(
                 }
                 if let Some(actor) = &context.actor {
                     event = event.with_context("actor_id", actor.id.to_string());
+                    if let Some(delegation_id) = actor.delegation_id {
+                        event =
+                            event.with_context("delegation_id", delegation_id.to_string());
+                    }
                 }
                 audit_deny(&guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
             }
             GuardDecision::Allowed {
                 principal,
+                subject,
+                delegation_id,
                 action,
                 resource,
                 reason,
                 context,
             } => {
                 let mut event = AuditEvent::new(AuditKind::Allow, SERVICE)
-                    .for_principal(principal.id)
+                    .for_principal(subject)
                     .with_action(action)
                     .with_resource(resource)
                     .with_reason(reason)
@@ -443,6 +701,9 @@ pub async fn guard_middleware(
                     .with_context("source", remote.to_string());
                 if let Some(actor) = &context.actor {
                     event = event.with_context("actor_id", actor.id.to_string());
+                }
+                if let Some(delegation_id) = delegation_id {
+                    event = event.with_context("delegation_id", delegation_id.to_string());
                 }
                 if let Err(error) = guard.audit.audit(&event).await {
                     // Fail closed: a decision that cannot be audited is
@@ -695,6 +956,149 @@ impl IamPrincipalSource {
             .into()),
         }
     }
+}
+
+/// Fresh delegation records from the iam API, loaded per request with
+/// the caller's own credential.
+///
+/// iam's `GET /v0/delegations/{id}` introspection route (ADR-0012) is
+/// the consumer's window into the delegation chain: its who-contract
+/// admits the delegator, the delegated agent, or an org admin, so an
+/// agent's own bearer token is exactly the privilege needed to read its
+/// own delegation — the same self-read principle
+/// [`IamPrincipalSource`] uses for principals. The guard verifies the
+/// whole chain against the fresh record per request: revocation and
+/// expiry are visible the moment they happen, with no cached copy to
+/// go stale. A revoked delegation stays readable to its parties — a
+/// consumer guard must be able to see the revoked state to enforce it.
+pub struct IamDelegationSource {
+    /// The HTTP client, built with the same short timeouts as the
+    /// principal source: a hung iam fails fast per request instead of
+    /// stalling every guarded request.
+    http: reqwest::Client,
+    /// The iam API base URL, e.g. `http://127.0.0.1:8080`.
+    base: reqwest::Url,
+    /// The connect timeout for every introspection read.
+    connect_timeout: Duration,
+    /// The total timeout for every introspection read.
+    timeout: Duration,
+}
+
+impl IamDelegationSource {
+    /// Builds the source for an iam API at `iam_url`, with the same
+    /// `connect_timeout` and total `timeout` pattern as the principal
+    /// source — normally the same configured values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL is invalid or the HTTP client cannot
+    /// be built.
+    pub fn new(iam_url: &str, connect_timeout: Duration, timeout: Duration) -> SharedResult<Self> {
+        let mut base = reqwest::Url::parse(iam_url)
+            .map_err(|e| format!("the configured iam URL `{iam_url}` is invalid: {e}"))?;
+        base.path_segments_mut()
+            .map_err(|_| format!("the configured iam URL `{iam_url}` is invalid"))?
+            .pop_if_empty();
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("failed to build the iam API client: {e}"))?;
+        Ok(IamDelegationSource {
+            http,
+            base,
+            connect_timeout,
+            timeout,
+        })
+    }
+
+    /// The connect timeout applied to every introspection read.
+    #[must_use]
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// The total timeout applied to every introspection read.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The iam API base URL the source reads from.
+    #[must_use]
+    pub fn base(&self) -> &reqwest::Url {
+        &self.base
+    }
+
+    /// Loads one delegation's fresh record with the caller's own token.
+    ///
+    /// `Ok(None)` means iam knows no delegation with this id (iam's
+    /// introspection answers `403` uniformly for a forbidden and an
+    /// unknown id, so `None` surfaces through the refused read as a
+    /// fail-closed error, exactly like the principal source); every
+    /// other failure — iam unreachable, the read refused, a malformed
+    /// response — is an error the guard fails closed on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam cannot answer or refuses the read.
+    pub async fn load(&self, id: Uuid, bearer: &str) -> SharedResult<Option<DelegationDetail>> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "the iam URL has no path segments".to_string())?
+            .extend(["v0", "delegations", &id.to_string()]);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        match response.status() {
+            reqwest::StatusCode::OK => {
+                let detail: DelegationDetail = response
+                    .json()
+                    .await
+                    .map_err(|e| format!("the iam API returned a malformed delegation: {e}"))?;
+                if detail.delegation_id != id {
+                    return Err(format!(
+                        "the iam API answered for delegation `{}`, not `{id}`",
+                        detail.delegation_id
+                    )
+                    .into());
+                }
+                Ok(Some(detail))
+            }
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            status => Err(format!(
+                "iam refused the delegation read for `{id}`: {status} — the guard fails closed"
+            )
+            .into()),
+        }
+    }
+}
+
+/// The iam API's delegation representation, `GET /v0/delegations/{id}`
+/// — iam's `DelegationIntrospection`, mirrored field for field.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DelegationDetail {
+    /// The delegation id.
+    pub delegation_id: Uuid,
+    /// The delegator the agent acts on behalf of.
+    pub delegator_id: Uuid,
+    /// The agent holding the delegation.
+    pub agent_id: Uuid,
+    /// The delegated scopes — the strictly smaller subset.
+    pub scopes: Vec<String>,
+    /// When the delegation was issued.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When the delegation expires.
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    /// Whether the delegation was revoked.
+    pub revoked: bool,
+    /// When the delegation was revoked, when it was.
+    #[serde(default)]
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The iam API's principal representation, `GET /v0/principals/{id}`.
@@ -1170,6 +1574,7 @@ mod tests {
             crate::openapi::contracts()?,
             TokenVerifier::from_public_key(&public)?,
             IamPrincipalSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
+            IamDelegationSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
             authorizer,
             sink,
             public_routes(),
@@ -1265,8 +1670,8 @@ mod tests {
         let response = http.get(format!("{base}/v0/envs")).send().await?;
         assert_eq!(response.status(), 401, "no token means no entry");
 
-        // a delegated agent token: the chain cannot be verified here, so
-        // it is denied fail-closed — the launcher-critical behavior
+        // a delegated agent token naming a delegation this iam does not
+        // know: the chain cannot be verified, so it is denied fail-closed
         let delegated = authority
             .issue(aioverload_iam::token::TokenRequest {
                 subject: admin,
@@ -1288,7 +1693,14 @@ mod tests {
         assert_eq!(
             response.status(),
             403,
-            "a delegated agent token is denied, not guessed at"
+            "a delegated agent token over an unknown delegation is denied"
+        );
+        let body: serde_json::Value = response.json().await?;
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("no longer exists")),
+            "the denial names the chain failure: {body}"
         );
 
         // bad token: a token from a foreign authority
@@ -1344,18 +1756,323 @@ mod tests {
         assert_eq!(recorded[3].action, "iam.route.undeclared");
         assert_eq!(recorded[0].source, SERVICE);
         assert_eq!(recorded[0].principal_id, Some(admin));
-        // the delegated-agent denial: audited with the fail-closed reason
-        assert_eq!(recorded[5].action, "iam.route.authentication");
+        // the delegated-chain denial: audited with the attempted action
+        // and the named chain failure
+        assert_eq!(recorded[5].action, "sandbox.envs.list");
         assert!(
             recorded[5]
                 .reason
                 .as_deref()
                 .expect("the delegated denial names itself")
-                .contains("delegated agent tokens"),
-            "the denial names the fail-closed rule: {:?}",
+                .contains("no longer exists"),
+            "the denial names the chain failure: {:?}",
             recorded[5].reason
         );
+        assert_eq!(recorded[5].principal_id, Some(admin));
+        assert!(
+            recorded[5]
+                .context
+                .get("delegation_id")
+                .is_some_and(|id| !id.is_empty()),
+            "the denial names the delegation record it refused"
+        );
         assert_eq!(recorded[6].action, "iam.route.authentication");
+
+        server.abort();
+        Ok(())
+    }
+
+    /// The delegation chain, decision by decision: a valid chain passes
+    /// (and the handler receives the delegator — the substitution), every
+    /// broken chain denies with the reason naming the break, and the
+    /// substituted principal carries no roles, so a delegation can never
+    /// escalate to admin.
+    #[tokio::test]
+    async fn the_guard_verifies_delegation_chains_and_substitutes_the_delegator() -> SharedResult<()>
+    {
+        use axum::Json;
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        use serde_json::json;
+
+        let admin = Uuid::now_v7();
+        let agent = Uuid::now_v7();
+        let plain = Uuid::now_v7();
+        let valid = Uuid::now_v7();
+        let revoked = Uuid::now_v7();
+        let expired = Uuid::now_v7();
+        let wrong_agent = Uuid::now_v7();
+        let wrong_delegator = Uuid::now_v7();
+        let narrow = Uuid::now_v7();
+
+        let expired_at = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let live_until = chrono::Utc::now() + chrono::Duration::seconds(3600);
+        let delegation_json = move |id: Uuid, delegator: Uuid, agent_id: Uuid, revoked: bool| {
+            json!({
+                "delegation_id": id.to_string(),
+                "delegator_id": delegator.to_string(),
+                "agent_id": agent_id.to_string(),
+                "scopes": if id == narrow {
+                    Vec::<&str>::new()
+                } else {
+                    vec!["events.sandbox"]
+                },
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "expires_at": if id == expired {
+                    expired_at.to_rfc3339()
+                } else {
+                    live_until.to_rfc3339()
+                },
+                "revoked": revoked,
+                "revoked_at": if revoked {
+                    Some(chrono::Utc::now().to_rfc3339())
+                } else {
+                    None
+                },
+            })
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/v0/principals/{id}",
+                axum::routing::get(move |Path(id): Path<Uuid>| async move {
+                    let (kind, name, roles) = if id == admin {
+                        ("human", "admin", vec!["org-admin"])
+                    } else if id == agent {
+                        ("agent", "the-agent", Vec::<&str>::new())
+                    } else if id == plain {
+                        ("human", "alice", Vec::<&str>::new())
+                    } else {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({ "error": "unknown principal" })),
+                        )
+                            .into_response();
+                    };
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "id": id.to_string(),
+                            "kind": kind,
+                            "name": name,
+                            "disabled": false,
+                            "roles": roles,
+                            "scopes": [],
+                            "delegations": [],
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/v0/delegations/{id}",
+                axum::routing::get(move |Path(id): Path<Uuid>| async move {
+                    let body = match id {
+                        id if id == valid => delegation_json(id, admin, agent, false),
+                        id if id == revoked => delegation_json(id, admin, agent, true),
+                        id if id == expired => delegation_json(id, admin, agent, false),
+                        id if id == wrong_agent => delegation_json(id, admin, plain, false),
+                        id if id == wrong_delegator => delegation_json(id, plain, agent, false),
+                        id if id == narrow => delegation_json(id, admin, agent, false),
+                        _ => {
+                            return (
+                                axum::http::StatusCode::NOT_FOUND,
+                                Json(json!({ "error": "unknown delegation" })),
+                            )
+                                .into_response();
+                        }
+                    };
+                    (axum::http::StatusCode::OK, Json(body)).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let iam_base = format!("http://{addr}");
+
+        let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+        let (state, authority) = test_guard(&iam_base, sink.clone()).await?;
+
+        // the guarded router: create (any authenticated) answers with the
+        // principal the guard handed the handler; list stays org-admin
+        let app = axum::Router::new()
+            .route(
+                "/v0/envs",
+                axum::routing::post(
+                    |axum::Extension(principal): axum::Extension<
+                        aioverload_iam::principal::Principal,
+                    >| async move { principal.id.to_string() },
+                ),
+            )
+            .route("/v0/envs", axum::routing::get(|| async { "listed" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                guard_middleware,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let mint = |subject: Uuid,
+                    actor: Option<aioverload_iam::principal::Actor>,
+                    scopes: &[String]|
+         -> SharedResult<String> {
+            Ok(authority
+                .issue(aioverload_iam::token::TokenRequest {
+                    subject,
+                    kind: aioverload_iam::principal::PrincipalKind::Agent,
+                    scopes,
+                    on_behalf_of: actor,
+                    ttl: Duration::from_secs(60),
+                })?
+                .token)
+        };
+        let actor_on = |delegation: Uuid| aioverload_iam::principal::Actor {
+            id: admin,
+            kind: aioverload_iam::principal::PrincipalKind::Human,
+            delegation_id: Some(delegation),
+        };
+        let sandbox_scope = ["events.sandbox".to_string()];
+
+        // a valid chain passes create, and the handler receives the
+        // DELEGATOR — the substitution, proven downstream
+        let token = mint(agent, Some(actor_on(valid)), &sandbox_scope)?;
+        let response = http
+            .post(format!("{base}/v0/envs"))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 200, "a valid chain passes create");
+        assert_eq!(
+            response.text().await?,
+            admin.to_string(),
+            "the handler receives the delegator: environments an agent \
+             creates are owned by its delegator"
+        );
+
+        // ...but the substituted principal carries no roles: even a
+        // delegation from the org-admin does not carry org-admin
+        let response = http
+            .get(format!("{base}/v0/envs"))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            403,
+            "roles are never delegated — no admin escalation through a chain"
+        );
+
+        // every broken chain denies, with the reason naming the break
+        for (_delegation, subject, actor, reason) in [
+            (
+                revoked,
+                agent,
+                actor_on(revoked),
+                "the delegation was revoked",
+            ),
+            (expired, agent, actor_on(expired), "the delegation expired"),
+            (
+                wrong_agent,
+                agent,
+                actor_on(wrong_agent),
+                "the token's agent does not match its delegation",
+            ),
+            (
+                wrong_delegator,
+                agent,
+                {
+                    let mut actor = actor_on(wrong_delegator);
+                    actor.id = admin;
+                    actor
+                },
+                "the token's delegator does not match its delegation",
+            ),
+            (
+                narrow,
+                agent,
+                actor_on(narrow),
+                "the token's scopes exceed its delegation",
+            ),
+        ] {
+            let token = mint(subject, Some(actor), &sandbox_scope)?;
+            let response = http
+                .post(format!("{base}/v0/envs"))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let status = response.status();
+            let body: serde_json::Value = response.json().await?;
+            assert_eq!(status, 403, "the broken chain `{reason}` denies: {body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(reason)),
+                "the denial names `{reason}`: {body}"
+            );
+        }
+
+        // an agent token without a chain at all, and an actor without a
+        // delegation record id: both unverifiable, both denied
+        let token = mint(agent, None, &sandbox_scope)?;
+        let response = http
+            .post(format!("{base}/v0/envs"))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            403,
+            "an agent always acts through a delegation"
+        );
+        let token = mint(
+            agent,
+            Some(aioverload_iam::principal::Actor {
+                id: admin,
+                kind: aioverload_iam::principal::PrincipalKind::Human,
+                delegation_id: None,
+            }),
+            &sandbox_scope,
+        )?;
+        let response = http
+            .post(format!("{base}/v0/envs"))
+            .bearer_auth(&token)
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            403,
+            "an actor without a delegation record id cannot be verified"
+        );
+
+        // the audit trail: the allow names the agent as the principal,
+        // the delegator as the actor, and the delegation record
+        let recorded = sink.0.lock().expect("the recording lock").clone();
+        let allow = recorded
+            .iter()
+            .find(|event| event.kind == aioverload_iam::audit::AuditKind::Allow)
+            .expect("the valid chain's allow");
+        assert_eq!(allow.principal_id, Some(agent), "the agent is the caller");
+        assert_eq!(
+            allow.context.get("actor_id").map(String::as_str),
+            Some(admin.to_string().as_str()),
+            "the delegator is the actor"
+        );
+        assert_eq!(
+            allow.context.get("delegation_id").map(String::as_str),
+            Some(valid.to_string().as_str()),
+            "the delegation record is named"
+        );
 
         server.abort();
         Ok(())

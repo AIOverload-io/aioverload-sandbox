@@ -112,11 +112,14 @@ async fn run(args: Args) -> SharedResult<()> {
         aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
     );
     let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
-    let principals = guard::IamPrincipalSource::new(
-        &config.guard.iam_url,
+    let read_timeouts = (
         std::time::Duration::from_millis(config.guard.iam_connect_timeout_ms),
         std::time::Duration::from_millis(config.guard.iam_timeout_ms),
-    )?;
+    );
+    let principals =
+        guard::IamPrincipalSource::new(&config.guard.iam_url, read_timeouts.0, read_timeouts.1)?;
+    let delegations =
+        guard::IamDelegationSource::new(&config.guard.iam_url, read_timeouts.0, read_timeouts.1)?;
     tracing::info!(
         iam = %config.guard.iam_url,
         token_public_key = verifier.public_key_b64(),
@@ -126,6 +129,7 @@ async fn run(args: Args) -> SharedResult<()> {
         openapi::contracts()?,
         verifier,
         principals,
+        delegations,
         authorizer,
         audit,
         guard::public_routes(),

@@ -393,6 +393,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         aioverload_sandbox::openapi::contracts()?,
         guard::TokenVerifier::from_public_key(&signing_public)?,
         guard::IamPrincipalSource::new(&iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
+        guard::IamDelegationSource::new(&iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
         authorizer,
         audit,
         guard::public_routes(),
@@ -668,8 +669,10 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     assert_eq!(response.status(), 401, "a foreign token fails verification");
 
     // a delegated agent token: minted through iam's real delegation flow
-    // (a proper scope subset), denied fail-closed by the sandbox — the
-    // launcher-critical behavior, proven against iam's own minting
+    // (a proper scope subset) — the chain now verifies, so the decision
+    // runs on the substituted delegator; list stays org-admin and roles
+    // never ride a chain, so the agent is denied by the policy, and the
+    // denial names the delegation record
     let delegator_password = "guard-test-delegator".to_string();
     let create_delegator = reqwest::Client::new()
         .post(format!("{iam_base}/v0/principals"))
@@ -722,11 +725,17 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         .bearer_auth(&agent_token)
         .send()
         .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
     assert_eq!(
-        response.status(),
-        403,
-        "a delegated agent token is denied fail-closed, not guessed at: {}",
-        response.text().await?
+        status, 403,
+        "a chain-valid agent token still cannot list: roles are never delegated: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no policy permits")),
+        "the denial is the policy deny, not a chain failure: {body}"
     );
 
     // --- the audit trail, through iam's own query ---------------------
@@ -811,14 +820,17 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             .flatten()
             .any(|entry| {
                 entry["source"].as_str() == Some(guard::SERVICE)
-                    && entry["action"].as_str() == Some("iam.route.authentication")
+                    && entry["action"].as_str() == Some("sandbox.envs.list")
                     && entry["reason"]
                         .as_str()
-                        .is_some_and(|reason| reason.contains("delegated agent tokens"))
+                        .is_some_and(|reason| reason.contains("no policy permits"))
+                    && entry["context"]["delegation_id"]
+                        .as_str()
+                        .is_some_and(|id| id == minted["delegation_id"].as_str().unwrap_or(""))
             });
         assert!(
             named,
-            "the trail carries the delegated-agent denial with its reason"
+            "the trail carries the delegated list deny with the delegation record it rode"
         );
     }
     // iam's own decisions are on the same trail: the guard's
