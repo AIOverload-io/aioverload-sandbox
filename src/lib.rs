@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod isolation;
 pub mod manifest;
 pub mod services;
 pub mod toolsets;
