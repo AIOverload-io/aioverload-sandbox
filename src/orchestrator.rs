@@ -171,13 +171,13 @@ impl Orchestrator {
     /// Returns a clear error when the manifest is invalid, a catalog id is
     /// unknown, a service id is attached twice, or selective egress is
     /// requested (not implemented in v0 — deny by default, never fail open).
-    pub fn plan_env(&self, manifest: &Manifest) -> SharedResult<EnvPlan> {
+    pub fn plan_env(&self, manifest: &Manifest, creator: Uuid) -> SharedResult<EnvPlan> {
         manifest.validate()?;
-        self.plan_validated_env(manifest)
+        self.plan_validated_env(manifest, creator)
     }
 
     /// Plans an already-validated manifest (validation is not repeated).
-    fn plan_validated_env(&self, manifest: &Manifest) -> SharedResult<EnvPlan> {
+    fn plan_validated_env(&self, manifest: &Manifest, creator: Uuid) -> SharedResult<EnvPlan> {
         let env_id = Uuid::now_v7();
         let created_at = Utc::now();
         let hex = env_id.simple().to_string();
@@ -208,8 +208,14 @@ impl Orchestrator {
                                order: usize,
                                extra: BTreeMap<String, String>|
          -> HashMap<String, String> {
-            let mut labels =
-                isolation::env_labels(env_id, &manifest.name, &manifest.owner, created_at, role);
+            let mut labels = isolation::env_labels(
+                env_id,
+                &manifest.name,
+                &manifest.owner,
+                creator,
+                created_at,
+                role,
+            );
             labels.insert(isolation::LABEL_ENTRY.into(), entry.into());
             labels.insert(isolation::LABEL_ORDER.into(), order.to_string());
             if primary {
@@ -405,6 +411,7 @@ impl Orchestrator {
 
         Ok(EnvPlan {
             env_id,
+            creator,
             name: manifest.name.clone(),
             owner: manifest.owner.clone(),
             created_at,
@@ -426,8 +433,8 @@ impl Orchestrator {
     /// pulled, the workspace bootstrap fails, a service does not become
     /// healthy in time, or a toolset setup command exits nonzero. On failure
     /// the partial environment is destroyed — nothing is left behind.
-    pub async fn create_env(&self, manifest: &Manifest) -> SharedResult<EnvRecord> {
-        let plan = self.plan_env(manifest)?;
+    pub async fn create_env(&self, manifest: &Manifest, creator: Uuid) -> SharedResult<EnvRecord> {
+        let plan = self.plan_env(manifest, creator)?;
         self.materialize(plan).await
     }
 
@@ -470,6 +477,7 @@ impl Orchestrator {
             plan.env_id,
             &plan.name,
             &plan.owner,
+            plan.creator,
             plan.created_at,
             "network",
         );
@@ -493,6 +501,7 @@ impl Orchestrator {
             plan.env_id,
             &plan.name,
             &plan.owner,
+            plan.creator,
             plan.created_at,
             "workspace",
         );
@@ -518,6 +527,7 @@ impl Orchestrator {
                             plan.env_id,
                             &plan.name,
                             &plan.owner,
+                            plan.creator,
                             plan.created_at,
                             "data",
                         )),
@@ -1186,8 +1196,12 @@ pub struct EnvPlan {
     pub env_id: Uuid,
     /// Environment name from the manifest.
     pub name: String,
-    /// Owner from the manifest.
+    /// Owner label from the manifest (display only).
     pub owner: String,
+    /// The creating principal's id: the platform owner of the
+    /// environment, recorded on every resource's labels and named by
+    /// the attribute resolver as the resource's owner.
+    pub creator: Uuid,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Name of the internal environment network.
@@ -1383,6 +1397,10 @@ fn healthcheck(spec: &HealthcheckSpec) -> HealthConfig {
     }
 }
 
+/// The Cedar entity kind of an environment — the kind the route
+/// contracts declare and the attribute resolver serves.
+pub const ENV_KIND: &str = "SandboxEnv";
+
 /// Flattens a `KEY=VALUE` map into env lines.
 fn env_lines(env: &BTreeMap<String, String>) -> Vec<String> {
     env.iter().map(|(k, v)| format!("{k}={v}")).collect()
@@ -1405,6 +1423,62 @@ fn env_of(summary: &ContainerSummary) -> Option<Uuid> {
         .get(isolation::LABEL_ENV)?
         .parse()
         .ok()
+}
+
+/// The resource attributes of one environment, from its labels: the
+/// creator principal the creation handler recorded. An environment
+/// without a creator label (created before the adoption round) owns
+/// nothing — the owner arm cannot match, so non-admins are denied
+/// while the role arm stays alive (ADR-0012's containment).
+fn env_attributes(
+    labels: &std::collections::HashMap<String, String>,
+) -> aioverload_iam::ResourceAttributes {
+    match labels
+        .get(crate::isolation::LABEL_CREATOR)
+        .map(String::as_str)
+    {
+        Some(creator) => match creator.parse::<Uuid>() {
+            Ok(creator) => aioverload_iam::ResourceAttributes::owned_by([creator]),
+            // a malformed creator label is data trouble, not an empty
+            // owner: the guard denies fail-closed with the reason
+            Err(_) => aioverload_iam::ResourceAttributes::empty(),
+        },
+        None => aioverload_iam::ResourceAttributes::empty(),
+    }
+}
+
+/// The ownership resolver: the sandbox's own store is the engine's
+/// labels, and an environment's owner is the principal that created it
+/// — resolved per decision, never from client input (ADR-0012). Only
+/// the environment kind is served; any other kind is a misdeclaration.
+impl aioverload_iam::AttributeResolver for Orchestrator {
+    fn resolve(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> aioverload_iam::BoxFuture<
+        '_,
+        aioverload_iam::SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+    > {
+        let kind = kind.to_string();
+        let id = id.to_string();
+        Box::pin(async move {
+            if kind != ENV_KIND {
+                return Err(format!("no resource attributes are served for kind `{kind}`").into());
+            }
+            let env_id: Uuid = id
+                .parse()
+                .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+            let containers = self.env_containers(env_id).await?;
+            let Some(first) = containers.first() else {
+                // no such environment: unknown to the resolver — the
+                // guard denies, audited
+                return Ok(None);
+            };
+            let labels = first.labels.clone().unwrap_or_default();
+            Ok(Some(env_attributes(&labels)))
+        })
+    }
 }
 
 /// The creation timestamp label of one container, in Unix seconds.
@@ -1534,7 +1608,7 @@ mod tests {
     fn planning_builds_one_isolated_container_per_toolset() {
         let orchestrator = orchestrator();
         let plan = orchestrator
-            .plan_env(&manifest(&["python-uv", "node"], &[]))
+            .plan_env(&manifest(&["python-uv", "node"], &[]), creator())
             .unwrap();
         assert_eq!(plan.toolsets.len(), 2);
         let primary = &plan.toolsets[0];
@@ -1594,7 +1668,7 @@ mod tests {
     fn planning_attaches_services_with_credentials_and_healthchecks() {
         let orchestrator = orchestrator();
         let plan = orchestrator
-            .plan_env(&manifest(&["python-uv"], &["postgres", "redis"]))
+            .plan_env(&manifest(&["python-uv"], &["postgres", "redis"]), creator())
             .unwrap();
         assert_eq!(plan.services.len(), 2);
 
@@ -1644,7 +1718,7 @@ mod tests {
     fn s3_service_uses_a_user_owned_tmpfs_data_dir() {
         let orchestrator = orchestrator();
         let plan = orchestrator
-            .plan_env(&manifest(&["shell"], &["s3"]))
+            .plan_env(&manifest(&["shell"], &["s3"]), creator())
             .unwrap();
         let s3 = &plan.services[0];
         assert_eq!(s3.container.user, "1000");
@@ -1659,11 +1733,72 @@ mod tests {
         );
     }
 
+    /// A fresh creating principal for every planned environment.
+    fn creator() -> Uuid {
+        Uuid::now_v7()
+    }
+
+    /// The label mapping: a creator label names exactly one owner; a
+    /// missing or malformed label owns nothing (the deny shape that
+    /// keeps the role arm alive for admins).
+    #[tokio::test]
+    async fn env_labels_map_to_owner_attributes() {
+        let creator = Uuid::now_v7();
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(
+            crate::isolation::LABEL_CREATOR.to_string(),
+            creator.to_string(),
+        );
+        assert_eq!(
+            env_attributes(&labels),
+            aioverload_iam::ResourceAttributes::owned_by([creator])
+        );
+        labels.remove(crate::isolation::LABEL_CREATOR);
+        assert_eq!(
+            env_attributes(&labels),
+            aioverload_iam::ResourceAttributes::empty(),
+            "an environment without a creator label owns nothing"
+        );
+        labels.insert(
+            crate::isolation::LABEL_CREATOR.to_string(),
+            "not a uuid".into(),
+        );
+        assert_eq!(
+            env_attributes(&labels),
+            aioverload_iam::ResourceAttributes::empty(),
+            "a malformed creator label owns nothing — deny, not guess"
+        );
+    }
+
+    /// The resolver serves exactly the environment kind, and exactly
+    /// uuid ids — the misdeclare-safe guards (ADR-0012's caveat), both
+    /// failing before any engine call.
+    #[tokio::test]
+    async fn the_resolver_serves_only_env_kind_and_uuid_ids() {
+        let orchestrator = orchestrator();
+        use aioverload_iam::AttributeResolver;
+        let wrong_kind = orchestrator
+            .resolve("SandboxToolset", "some id")
+            .await
+            .unwrap_err();
+        assert!(
+            wrong_kind
+                .to_string()
+                .contains("no resource attributes are served"),
+            "a misdeclared kind is refused: {wrong_kind}"
+        );
+        let bad_id = orchestrator.resolve(ENV_KIND, "all").await.unwrap_err();
+        assert!(
+            bad_id.to_string().contains("is not a uuid"),
+            "a literal collection id trips the guard fail-closed: {bad_id}"
+        );
+    }
+
     #[test]
     fn every_planned_container_carries_the_env_labels() {
         let orchestrator = orchestrator();
         let plan = orchestrator
-            .plan_env(&manifest(&["node"], &["postgres"]))
+            .plan_env(&manifest(&["node"], &["postgres"]), creator())
             .unwrap();
         let mut all = vec![&plan.bootstrap];
         all.extend(plan.toolsets.iter().map(|toolset| &toolset.container));
@@ -1682,6 +1817,11 @@ mod tests {
             assert_eq!(
                 labels.get(isolation::LABEL_OWNER).map(String::as_str),
                 Some("launcher")
+            );
+            assert_eq!(
+                labels.get(isolation::LABEL_CREATOR).map(String::as_str),
+                Some(plan.creator.to_string().as_str()),
+                "the creating principal rides every resource's labels"
             );
             assert!(labels.contains_key(isolation::LABEL_CREATED));
             assert!(labels.contains_key(isolation::LABEL_ENTRY));
@@ -1710,17 +1850,17 @@ mod tests {
     fn planning_rejects_unknown_catalog_ids_and_duplicates() {
         let orchestrator = orchestrator();
         let err = orchestrator
-            .plan_env(&manifest(&["haskell"], &[]))
+            .plan_env(&manifest(&["haskell"], &[]), creator())
             .unwrap_err();
         assert!(err.to_string().contains("haskell"));
 
         let err = orchestrator
-            .plan_env(&manifest(&["node"], &["cassandra"]))
+            .plan_env(&manifest(&["node"], &["cassandra"]), creator())
             .unwrap_err();
         assert!(err.to_string().contains("cassandra"));
 
         let err = orchestrator
-            .plan_env(&manifest(&["node"], &["postgres", "postgres"]))
+            .plan_env(&manifest(&["node"], &["postgres", "postgres"]), creator())
             .unwrap_err();
         assert!(
             err.to_string().contains("twice"),
@@ -1737,7 +1877,9 @@ mod tests {
             ToolsetCatalog::with_extras(vec![weird]).unwrap(),
             ServiceCatalog::builtins(),
         );
-        let plan = orchestrator.plan_env(&manifest(&["weird"], &[])).unwrap();
+        let plan = orchestrator
+            .plan_env(&manifest(&["weird"], &[]), creator())
+            .unwrap();
         assert_eq!(
             plan.bootstrap.cmd,
             vec!["sh", "-c", BOOTSTRAP_SCRIPT, "bootstrap", "u_1x"],
@@ -1759,7 +1901,7 @@ mod tests {
             ServiceCatalog::builtins(),
         );
         let err = orchestrator
-            .plan_env(&manifest(&["root-shell"], &[]))
+            .plan_env(&manifest(&["root-shell"], &[]), creator())
             .unwrap_err();
         assert!(
             err.to_string().contains("the container user is `0`"),
@@ -1777,7 +1919,7 @@ mod tests {
             ServiceCatalog::with_extras(vec![root_pg]).unwrap(),
         );
         let err = orchestrator
-            .plan_env(&manifest(&["shell"], &["root-pg"]))
+            .plan_env(&manifest(&["shell"], &["root-pg"]), creator())
             .unwrap_err();
         assert!(
             err.to_string().contains("the container user is `0`"),
@@ -1790,7 +1932,7 @@ mod tests {
         let orchestrator = orchestrator();
         let mut manifest = manifest(&["node"], &[]);
         manifest.network.allowed_hosts = vec!["pypi.org".into()];
-        let err = orchestrator.plan_env(&manifest).unwrap_err();
+        let err = orchestrator.plan_env(&manifest, creator()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("selective egress"), "{msg}");
         assert!(msg.contains("pypi.org"), "{msg}");
@@ -1801,9 +1943,9 @@ mod tests {
         let orchestrator = orchestrator();
         let mut bad_memory = manifest(&["node"], &[]);
         bad_memory.limits.memory_mb = 1;
-        assert!(orchestrator.plan_env(&bad_memory).is_err());
+        assert!(orchestrator.plan_env(&bad_memory, creator()).is_err());
         let empty_toolsets = manifest(&[], &[]);
-        assert!(orchestrator.plan_env(&empty_toolsets).is_err());
+        assert!(orchestrator.plan_env(&empty_toolsets, creator()).is_err());
     }
 
     #[test]
@@ -1825,7 +1967,9 @@ mod tests {
     #[test]
     fn names_are_derived_from_the_environment_id() {
         let orchestrator = orchestrator();
-        let plan = orchestrator.plan_env(&manifest(&["node"], &[])).unwrap();
+        let plan = orchestrator
+            .plan_env(&manifest(&["node"], &[]), creator())
+            .unwrap();
         let hex = &plan.env_id.simple().to_string();
         assert_eq!(plan.network_name, format!("aioverload-net-{hex}"));
         assert_eq!(plan.workspace_volume, format!("aioverload-ws-{hex}"));
@@ -1842,7 +1986,7 @@ mod tests {
     fn service_aliases_make_catalog_ids_dns_names() {
         let orchestrator = orchestrator();
         let plan = orchestrator
-            .plan_env(&manifest(&["node"], &["redis"]))
+            .plan_env(&manifest(&["node"], &["redis"]), creator())
             .unwrap();
         assert_eq!(plan.services[0].container.aliases, vec!["redis"]);
         assert_eq!(plan.services[0].connection.host, "redis");
@@ -1858,7 +2002,9 @@ mod tests {
             services: ServiceCatalog::builtins(),
             exec: ExecRunner::new(orchestrator().docker),
         };
-        let plan = orchestrator.plan_env(&manifest(&["shell"], &[])).unwrap();
+        let plan = orchestrator
+            .plan_env(&manifest(&["shell"], &[]), creator())
+            .unwrap();
         assert_eq!(
             plan.toolsets[0].setup_commands,
             vec!["echo ready > /workspace/setup-ran.txt"]

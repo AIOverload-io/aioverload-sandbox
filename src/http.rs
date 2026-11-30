@@ -34,6 +34,7 @@
 
 use std::sync::Arc;
 
+use aioverload_iam::authorizer::Authenticated;
 use aioverload_shared::tracing;
 use axum::Json;
 use axum::extract::Path;
@@ -198,11 +199,17 @@ fn env_id(raw: String) -> Result<Uuid, ApiError> {
 )]
 async fn create_env(
     State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
     Json(manifest): Json<Manifest>,
 ) -> Result<(StatusCode, Json<EnvRecord>), ApiError> {
+    // The environment's platform owner is its creator — the principal
+    // the guard verified (for a delegated agent, the substituted
+    // delegator: an environment an agent creates belongs to the
+    // principal it acts for). Recorded on every resource's labels,
+    // named by the attribute resolver at decision time.
     let record = state
         .orchestrator
-        .create_env(&manifest)
+        .create_env(&manifest, caller.id)
         .await
         .map_err(map_error)?;
     state.events.created(&record).await;
@@ -251,7 +258,7 @@ async fn list_envs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<EnvSum
             "action": "sandbox.envs.read",
             "access": "signed_in",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
@@ -285,7 +292,7 @@ async fn read_env(
             "action": "sandbox.envs.destroy",
             "access": "signed_in",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
@@ -334,7 +341,7 @@ pub struct ExecRequest {
             "action": "sandbox.envs.exec",
             "access": "signed_in",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
@@ -451,7 +458,7 @@ pub struct CopyFilesResponse {
             "action": "sandbox.envs.files",
             "access": "signed_in",
             "resource": {"kind": "SandboxEnv", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]

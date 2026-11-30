@@ -9,21 +9,21 @@ permit(principal,
 permit(principal,
     action == AiOverload::Action::"sandbox.envs.destroy",
     resource is AiOverload::SandboxEnv)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // sandbox.envs.exec
 @id("sandbox.envs.exec")
 permit(principal,
     action == AiOverload::Action::"sandbox.envs.exec",
     resource is AiOverload::SandboxEnv)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // sandbox.envs.files
 @id("sandbox.envs.files")
 permit(principal,
     action == AiOverload::Action::"sandbox.envs.files",
     resource is AiOverload::SandboxEnv)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // sandbox.envs.list
 @id("sandbox.envs.list")
@@ -37,7 +37,7 @@ when { principal.roles.contains("org-admin") };
 permit(principal,
     action == AiOverload::Action::"sandbox.envs.read",
     resource is AiOverload::SandboxEnv)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // sandbox.toolsets.list
 @id("sandbox.toolsets.list")

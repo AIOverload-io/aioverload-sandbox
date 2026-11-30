@@ -33,6 +33,11 @@ pub const LABEL_ENV: &str = "io.aioverload.env";
 pub const LABEL_NAME: &str = "io.aioverload.name";
 /// Label carrying the environment owner (the creating principal).
 pub const LABEL_OWNER: &str = "io.aioverload.owner";
+/// The creating principal's id (uuid): the platform owner of the
+/// environment — the id the attribute resolver names as the resource's
+/// owner (ADR-0012). Never derived from client input beyond the
+/// guard-verified principal.
+pub const LABEL_CREATOR: &str = "io.aioverload.creator";
 /// Label carrying the environment creation time, in Unix seconds.
 pub const LABEL_CREATED: &str = "io.aioverload.created";
 /// Label carrying the role of a container: `toolset` or `service`.
@@ -254,6 +259,7 @@ pub fn env_labels(
     env_id: uuid::Uuid,
     name: &str,
     owner: &str,
+    creator: uuid::Uuid,
     created: chrono::DateTime<chrono::Utc>,
     role: &str,
 ) -> std::collections::HashMap<String, String> {
@@ -262,6 +268,7 @@ pub fn env_labels(
     labels.insert(LABEL_ENV.into(), env_id.to_string());
     labels.insert(LABEL_NAME.into(), name.into());
     labels.insert(LABEL_OWNER.into(), owner.into());
+    labels.insert(LABEL_CREATOR.into(), creator.to_string());
     labels.insert(LABEL_CREATED.into(), created.timestamp().to_string());
     labels.insert(LABEL_ROLE.into(), role.into());
     labels
@@ -415,7 +422,14 @@ mod tests {
     fn env_labels_carry_the_environment_bookkeeping() {
         use chrono::TimeZone;
         let created = chrono::Utc.timestamp_opt(1730000000, 0).unwrap();
-        let labels = env_labels(uuid::Uuid::now_v7(), "demo", "launcher", created, "toolset");
+        let labels = env_labels(
+            uuid::Uuid::now_v7(),
+            "demo",
+            "launcher",
+            uuid::Uuid::now_v7(),
+            created,
+            "toolset",
+        );
         assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
         assert_eq!(labels.get(LABEL_ROLE).map(String::as_str), Some("toolset"));
         assert_eq!(

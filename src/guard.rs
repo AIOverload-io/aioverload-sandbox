@@ -1558,11 +1558,58 @@ mod tests {
         Ok((format!("http://{addr}"), admin, plain))
     }
 
+    /// A mock iam serving three principals: an org-admin, a plain
+    /// principal (the owner in the posture tests), and a stranger.
+    async fn mock_iam_three_principals() -> SharedResult<(String, Uuid, Uuid, Uuid)> {
+        use axum::Json;
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let admin = Uuid::now_v7();
+        let plain = Uuid::now_v7();
+        let stranger = Uuid::now_v7();
+        let app = axum::Router::new().route(
+            "/v0/principals/{id}",
+            axum::routing::get(move |Path(id): Path<Uuid>| async move {
+                let roles = if id == admin {
+                    vec!["org-admin"]
+                } else if id == plain || id == stranger {
+                    Vec::<&str>::new()
+                } else {
+                    return (
+                        axum::http::StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "unknown principal" })),
+                    )
+                        .into_response();
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    Json(serde_json::json!({
+                        "id": id.to_string(),
+                        "kind": "human",
+                        "name": "posture",
+                        "disabled": false,
+                        "roles": roles,
+                        "scopes": [],
+                        "delegations": [],
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((format!("http://{addr}"), admin, plain, stranger))
+    }
+
     /// One guard-state assembly: the committed policies, the committed
     /// contracts, a locally generated token authority, the mock iam.
     async fn test_guard(
         iam_base: &str,
         sink: Arc<dyn aioverload_iam::audit::AuditSink>,
+        attributes: Option<Arc<dyn aioverload_iam::AttributeResolver>>,
     ) -> SharedResult<(Arc<GuardState>, Arc<TokenAuthority>)> {
         let (schema, policies) = committed_cedar()?;
         let store = Arc::new(aioverload_iam::policy::PolicyStore::new());
@@ -1570,15 +1617,18 @@ mod tests {
         let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(store));
         let authority = TokenAuthority::generate()?;
         let (_, public) = authority.to_config();
-        let state = Arc::new(GuardState::new(
-            crate::openapi::contracts()?,
-            TokenVerifier::from_public_key(&public)?,
-            IamPrincipalSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
-            IamDelegationSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
-            authorizer,
-            sink,
-            public_routes(),
-        ));
+        let state = Arc::new(
+            GuardState::new(
+                crate::openapi::contracts()?,
+                TokenVerifier::from_public_key(&public)?,
+                IamPrincipalSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
+                IamDelegationSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
+                authorizer,
+                sink,
+                public_routes(),
+            )
+            .attributes(attributes),
+        );
         Ok((state, Arc::new(authority)))
     }
 
@@ -1590,7 +1640,7 @@ mod tests {
         use axum::routing::{get, post};
         let (iam_base, admin, plain) = mock_iam_two_principals().await?;
         let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
-        let (state, authority) = test_guard(&iam_base, sink.clone()).await?;
+        let (state, authority) = test_guard(&iam_base, sink.clone(), None).await?;
 
         let token_for = |id: Uuid| -> SharedResult<String> {
             Ok(authority
@@ -1893,7 +1943,7 @@ mod tests {
         let iam_base = format!("http://{addr}");
 
         let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
-        let (state, authority) = test_guard(&iam_base, sink.clone()).await?;
+        let (state, authority) = test_guard(&iam_base, sink.clone(), None).await?;
 
         // the guarded router: create (any authenticated) answers with the
         // principal the guard handed the handler; list stays org-admin
@@ -2078,12 +2128,207 @@ mod tests {
         Ok(())
     }
 
+    /// The ownership postures, mirroring iam's own six: only the
+    /// resolved owner passes an owner-gated route, and every resolver
+    /// trouble denies — missing resolver, failing resolver, unknown
+    /// resource, empty owner — while the admin's role arm never depends
+    /// on the resolver at all.
+    #[tokio::test]
+    async fn the_owner_postures_hold() -> SharedResult<()> {
+        use tower::util::ServiceExt;
+        // the fakes: a fixed owner, a failing source, an unknown-everything
+        // source, and an empty owner set
+        struct Owned(Uuid);
+        impl aioverload_iam::AttributeResolver for Owned {
+            fn resolve(
+                &self,
+                kind: &str,
+                _id: &str,
+            ) -> aioverload_iam::BoxFuture<
+                '_,
+                SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+            > {
+                let kind = kind.to_string();
+                Box::pin(async move {
+                    if kind != crate::orchestrator::ENV_KIND {
+                        return Err("no resource attributes are served".into());
+                    }
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([self.0])))
+                })
+            }
+        }
+        struct Failing;
+        impl aioverload_iam::AttributeResolver for Failing {
+            fn resolve(
+                &self,
+                _kind: &str,
+                _id: &str,
+            ) -> aioverload_iam::BoxFuture<
+                '_,
+                SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+            > {
+                Box::pin(std::future::ready(Err(
+                    "the owning service's store is unreachable".into(),
+                )))
+            }
+        }
+        struct Unknown;
+        impl aioverload_iam::AttributeResolver for Unknown {
+            fn resolve(
+                &self,
+                _kind: &str,
+                _id: &str,
+            ) -> aioverload_iam::BoxFuture<
+                '_,
+                SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+            > {
+                Box::pin(std::future::ready(Ok(None)))
+            }
+        }
+        struct Nobody;
+        impl aioverload_iam::AttributeResolver for Nobody {
+            fn resolve(
+                &self,
+                _kind: &str,
+                _id: &str,
+            ) -> aioverload_iam::BoxFuture<
+                '_,
+                SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+            > {
+                Box::pin(std::future::ready(Ok(Some(
+                    aioverload_iam::ResourceAttributes::empty(),
+                ))))
+            }
+        }
+
+        let (iam_base, admin, owner, stranger) = mock_iam_three_principals().await?;
+        let env_id = Uuid::now_v7();
+        let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+
+        // one request against one resolver posture
+        async fn read(
+            state: Arc<GuardState>,
+            authority: Arc<TokenAuthority>,
+            subject: Uuid,
+            env_id: Uuid,
+        ) -> SharedResult<(reqwest::StatusCode, serde_json::Value)> {
+            let token = authority
+                .issue(aioverload_iam::token::TokenRequest {
+                    subject,
+                    kind: aioverload_iam::principal::PrincipalKind::Human,
+                    scopes: &[],
+                    on_behalf_of: None,
+                    ttl: Duration::from_secs(60),
+                })?
+                .token;
+            let app = axum::Router::new()
+                .route(
+                    "/v0/envs/{id}",
+                    axum::routing::get(|| async { "the environment" }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    guard_middleware,
+                ));
+            let mut request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/v0/envs/{env_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())?;
+            // the in-process request carries its origin the way the
+            // serving stack would, so the audit trail names a source
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:42424".parse::<std::net::SocketAddr>()?,
+            ));
+            let response = app.oneshot(request).await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            Ok((status, body))
+        }
+
+        // 1. the resolved owner passes; everyone else is denied by policy
+        let (state, authority) =
+            test_guard(&iam_base, sink.clone(), Some(Arc::new(Owned(owner)))).await?;
+        let (status, _) = read(state.clone(), authority.clone(), owner, env_id).await?;
+        assert_eq!(status, 200, "the resolved owner reads its environment");
+        let (status, body) = read(state, authority, stranger, env_id).await?;
+        assert_eq!(status, 403, "a stranger is denied");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("no policy permits")),
+            "the deny is Cedar's: {body}"
+        );
+
+        // 2. a failing resolver is a source error: 503, the attempted
+        // action, and the reason named on the trail
+        let sink2 = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+        let (state, authority) =
+            test_guard(&iam_base, sink2.clone(), Some(Arc::new(Failing))).await?;
+        let (status, body) = read(state, authority, stranger, env_id).await?;
+        assert_eq!(status, 503, "a failing resolver fails closed");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("could not be resolved")),
+            "the denial names the attribute trouble: {body}"
+        );
+        let recorded = sink2.0.lock().expect("the recording lock").clone();
+        assert_eq!(
+            recorded[0].action, "sandbox.envs.read",
+            "the attempted action is named"
+        );
+        assert!(
+            recorded[0]
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("could not be resolved")),
+            "the audit row names the resolver failure"
+        );
+
+        // 3. no resolver at all: the owner gate denies, loudly
+        let (state, authority) = test_guard(&iam_base, sink.clone(), None).await?;
+        let (status, body) = read(state, authority, stranger, env_id).await?;
+        assert_eq!(status, 403, "an owner route without a resolver denies");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("no attribute resolver is registered")),
+            "the denial says what is missing: {body}"
+        );
+
+        // 4. an unknown resource denies
+        let (state, authority) =
+            test_guard(&iam_base, sink.clone(), Some(Arc::new(Unknown))).await?;
+        let (status, body) = read(state, authority, stranger, env_id).await?;
+        assert_eq!(status, 403, "an unknown resource denies");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("unknown to the attribute resolver")),
+            "the denial names the unknown resource: {body}"
+        );
+
+        // 5. an empty owner set denies the stranger...
+        let (state, authority) =
+            test_guard(&iam_base, sink.clone(), Some(Arc::new(Nobody))).await?;
+        let (status, _) = read(state.clone(), authority.clone(), owner, env_id).await?;
+        assert_eq!(status, 403, "an empty owner set cannot match");
+        // ...but the admin's role arm never depends on the resolver:
+        // attribute trouble never locks the administrators out
+        let (status, _) = read(state, authority, admin, env_id).await?;
+        assert_eq!(status, 200, "the admin passes through an empty owner set");
+
+        Ok(())
+    }
+
     /// Fail closed the other way: an allow whose audit fails is withdrawn.
     #[tokio::test]
     async fn an_allow_that_cannot_be_audited_is_withdrawn() -> SharedResult<()> {
         use axum::routing::post;
         let (iam_base, admin, _) = mock_iam_two_principals().await?;
-        let (state, authority) = test_guard(&iam_base, Arc::new(FailingSink)).await?;
+        let (state, authority) = test_guard(&iam_base, Arc::new(FailingSink), None).await?;
         let token = authority
             .issue(aioverload_iam::token::TokenRequest {
                 subject: admin,

@@ -306,6 +306,26 @@ mod tests {
             find("sandbox.envs.read").who.roles,
             vec!["org-admin".to_string()]
         );
+        // interim 2 lifted: the per-request env routes gate on the
+        // resolved owner (the creator) or an admin; the collection
+        // routes never do (create stays authenticated — the recorded
+        // scope-gating deviation; list stays org-admin — the plan's
+        // permanent shape)
+        for gated in [
+            "sandbox.envs.read",
+            "sandbox.envs.exec",
+            "sandbox.envs.files",
+            "sandbox.envs.destroy",
+        ] {
+            assert!(find(gated).who.owner, "{gated} gates on the owner");
+        }
+        for plain in [
+            "sandbox.envs.create",
+            "sandbox.envs.list",
+            "sandbox.toolsets.list",
+        ] {
+            assert!(!find(plain).who.owner, "{plain} never resolves attributes");
+        }
         assert_eq!(
             find("sandbox.toolsets.list").resource.kind,
             "SandboxToolset"

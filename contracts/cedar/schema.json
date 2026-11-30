@@ -134,6 +134,13 @@
           "attributes": {
             "id": {
               "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
             }
           }
         }

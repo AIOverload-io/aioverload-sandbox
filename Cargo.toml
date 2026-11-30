@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 lto = "thin"

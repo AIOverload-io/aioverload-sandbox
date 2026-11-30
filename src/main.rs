@@ -125,15 +125,20 @@ async fn run(args: Args) -> SharedResult<()> {
         token_public_key = verifier.public_key_b64(),
         "the platform guard is armed"
     );
-    let guard_state = Arc::new(guard::GuardState::new(
-        openapi::contracts()?,
-        verifier,
-        principals,
-        delegations,
-        authorizer,
-        audit,
-        guard::public_routes(),
-    ));
+    let guard_state = Arc::new(
+        guard::GuardState::new(
+            openapi::contracts()?,
+            verifier,
+            principals,
+            delegations,
+            authorizer,
+            audit,
+            guard::public_routes(),
+        )
+        // the ownership resolver: this service's own store — the
+        // engine's labels — answers for the environment kind
+        .attributes(Some(Arc::new(orchestrator.clone()))),
+    );
 
     if config.gc.interval_secs > 0 {
         let gc_orchestrator = orchestrator.clone();

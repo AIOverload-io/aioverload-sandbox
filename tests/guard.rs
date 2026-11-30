@@ -389,15 +389,26 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
         aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
     );
-    let guard_state = Arc::new(guard::GuardState::new(
-        aioverload_sandbox::openapi::contracts()?,
-        guard::TokenVerifier::from_public_key(&signing_public)?,
-        guard::IamPrincipalSource::new(&iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
-        guard::IamDelegationSource::new(&iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
-        authorizer,
-        audit,
-        guard::public_routes(),
-    ));
+    let guard_state = Arc::new(
+        guard::GuardState::new(
+            aioverload_sandbox::openapi::contracts()?,
+            guard::TokenVerifier::from_public_key(&signing_public)?,
+            guard::IamPrincipalSource::new(
+                &iam_base,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            )?,
+            guard::IamDelegationSource::new(
+                &iam_base,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            )?,
+            authorizer,
+            audit,
+            guard::public_routes(),
+        )
+        .attributes(Some(Arc::new(orchestrator.clone()))),
+    );
 
     // the undeclared graft: mounted on the guarded router, denied by the
     // guard before any handler logic — the anti-bypass proof
@@ -572,7 +583,9 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         "the rejected manifest created nothing"
     );
 
-    // the plain principal: create and toolsets are any-authenticated
+    // the plain principal owns what it creates: the full owner loop —
+    // create, read, exec (a real command in its real environment),
+    // files in and out — over its own environment, no admin anywhere
     let plain_manifest = Manifest {
         name: "guard-plain".into(),
         owner: "integration-test".into(),
@@ -586,30 +599,82 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     let toolsets = plain_client.toolsets().await?;
     assert!(!toolsets.is_empty(), "the plain principal lists toolsets");
 
-    // ...but list/inspect/exec/destroy are the admins-only interim
+    let inspected = plain_client.get_env(plain_record.env_id).await?;
+    assert_eq!(inspected.env_id, plain_record.env_id);
+    let outcome = plain_client
+        .exec(plain_record.env_id, vec!["echo".into(), "owned".into()])
+        .await?;
+    assert_eq!(outcome.exit_code, 0, "the owner execs in its own env");
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout).trim(), "owned");
+    plain_client
+        .copy_in(
+            plain_record.env_id,
+            vec![aioverload_sandbox::http::FilePayload {
+                path: "notes/owner.txt".into(),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(b"mine"),
+            }],
+        )
+        .await?;
+    let files = plain_client
+        .copy_out(plain_record.env_id, vec!["notes/owner.txt".into()])
+        .await?;
+    assert_eq!(files.len(), 1, "the owner copies files out");
+
+    // ...but the collection list stays org-admin — the plan's permanent
+    // shape for a listing route
+    let response = plain_client
+        .http()
+        .get(format!("{sandbox_base}/v0/envs"))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "listing every environment stays org-admin: {}",
+        response.text().await?
+    );
+
+    // a third principal is denied on the owner's environment — and the
+    // denial lands on the audit trail
+    let stranger_password = "guard-test-stranger".to_string();
+    let create_stranger = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/principals"))
+        .bearer_auth(&stack.admin.token)
+        .json(&json!({
+            "kind": "human",
+            "name": "stranger",
+            "password": stranger_password,
+            "roles": [],
+            "scopes": [],
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        create_stranger.status(),
+        201,
+        "the admin creates the stranger: {}",
+        create_stranger.text().await?
+    );
+    let stranger = stack
+        .exchange_password("stranger", &stranger_password)
+        .await?;
+    let stranger_client = stack.client(&stranger)?;
     for denied in [
-        "GET /v0/envs",
         "GET /v0/envs/{id}",
         "POST /v0/envs/{id}/exec",
+        "POST /v0/envs/{id}/files",
         "DELETE /v0/envs/{id}",
     ] {
         let response = match denied {
-            "GET /v0/envs" => {
-                plain_client
-                    .http()
-                    .get(format!("{sandbox_base}/v0/envs"))
-                    .send()
-                    .await?
-            }
             "GET /v0/envs/{id}" => {
-                plain_client
+                stranger_client
                     .http()
                     .get(format!("{sandbox_base}/v0/envs/{}", plain_record.env_id))
                     .send()
                     .await?
             }
             "POST /v0/envs/{id}/exec" => {
-                plain_client
+                stranger_client
                     .http()
                     .post(format!(
                         "{sandbox_base}/v0/envs/{}/exec",
@@ -622,8 +687,19 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
                     .send()
                     .await?
             }
+            "POST /v0/envs/{id}/files" => {
+                stranger_client
+                    .http()
+                    .post(format!(
+                        "{sandbox_base}/v0/envs/{}/files",
+                        plain_record.env_id
+                    ))
+                    .json(&json!({ "files": [] }))
+                    .send()
+                    .await?
+            }
             _ => {
-                plain_client
+                stranger_client
                     .http()
                     .delete(format!("{sandbox_base}/v0/envs/{}", plain_record.env_id))
                     .send()
@@ -633,7 +709,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         assert_eq!(
             response.status(),
             403,
-            "{denied} denies the plain principal: {}",
+            "{denied} denies a third principal on the owner's environment: {}",
             response.text().await?
         );
     }

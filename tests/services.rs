@@ -9,6 +9,7 @@
 //! backbone.
 
 use std::time::Duration;
+use uuid::Uuid;
 
 use aioverload_sandbox::manifest::Manifest;
 use aioverload_sandbox::manifest::NetworkPolicy;
@@ -49,7 +50,10 @@ async fn postgres_and_redis_provision_with_credentials_and_health()
 -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("svc-postgres-redis", &["postgres", "redis"]))
+        .create_env(
+            &manifest("svc-postgres-redis", &["postgres", "redis"]),
+            Uuid::now_v7(),
+        )
         .await?;
 
     assert_eq!(record.status, EnvStatus::Ready);
@@ -164,7 +168,7 @@ async fn postgres_and_redis_provision_with_credentials_and_health()
 async fn destroy_removes_containers_volumes_and_network() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("svc-destroy", &["redis"]))
+        .create_env(&manifest("svc-destroy", &["redis"]), Uuid::now_v7())
         .await?;
     let env_id = record.env_id;
 
@@ -224,7 +228,7 @@ async fn destroy_removes_containers_volumes_and_network() -> aioverload_sandbox:
 async fn gc_sweeps_abandoned_environments() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("svc-gc-fresh", &["redis"]))
+        .create_env(&manifest("svc-gc-fresh", &["redis"]), Uuid::now_v7())
         .await?;
     let env_id = record.env_id;
 
@@ -419,7 +423,7 @@ async fn lifecycle_events_publish_on_nats() -> aioverload_sandbox::SharedResult<
     let events_publisher = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("svc-lifecycle", &[]))
+        .create_env(&manifest("svc-lifecycle", &[]), Uuid::now_v7())
         .await?;
     let env_id = record.env_id;
     events_publisher.created(&record).await;

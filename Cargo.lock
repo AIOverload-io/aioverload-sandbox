@@ -86,6 +86,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tokio",
+ "tower",
  "utoipa",
  "uuid",
 ]

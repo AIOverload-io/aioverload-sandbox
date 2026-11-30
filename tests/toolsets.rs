@@ -15,6 +15,7 @@ use aioverload_sandbox::orchestrator::EnvStatus;
 use aioverload_sandbox::orchestrator::Orchestrator;
 use aioverload_sandbox::services::ServiceCatalog;
 use aioverload_sandbox::toolsets::ToolsetCatalog;
+use uuid::Uuid;
 
 /// Connects the orchestrator to the local engine.
 async fn orchestrator() -> aioverload_sandbox::SharedResult<Orchestrator> {
@@ -111,7 +112,7 @@ fn assert_isolation(inspect: &bollard::models::ContainerInspectResponse) {
 async fn python_uv_environment_runs_uv() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("toolset-python-uv", "python-uv"))
+        .create_env(&manifest("toolset-python-uv", "python-uv"), Uuid::now_v7())
         .await?;
 
     assert_eq!(record.status, EnvStatus::Ready);
@@ -184,7 +185,7 @@ async fn python_uv_environment_runs_uv() -> aioverload_sandbox::SharedResult<()>
 async fn node_environment_runs_node() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("toolset-node", "node"))
+        .create_env(&manifest("toolset-node", "node"), Uuid::now_v7())
         .await?;
 
     let outcome = orchestrator
@@ -228,7 +229,7 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
     )
     .await?;
     let record = orchestrator
-        .create_env(&manifest("toolset-setup", "shell"))
+        .create_env(&manifest("toolset-setup", "shell"), Uuid::now_v7())
         .await?;
 
     let outcome = orchestrator
@@ -264,7 +265,7 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
     )
     .await?;
     let err = orchestrator
-        .create_env(&manifest("toolset-broken-setup", "broken"))
+        .create_env(&manifest("toolset-broken-setup", "broken"), Uuid::now_v7())
         .await
         .unwrap_err();
     assert!(
@@ -285,7 +286,7 @@ async fn setup_commands_run_in_the_new_environment() -> aioverload_sandbox::Shar
 async fn environments_have_no_egress_by_default() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("toolset-no-egress", "python-uv"))
+        .create_env(&manifest("toolset-no-egress", "python-uv"), Uuid::now_v7())
         .await?;
 
     let outcome = orchestrator
@@ -319,7 +320,10 @@ async fn selective_egress_is_refused_loudly() -> aioverload_sandbox::SharedResul
     let orchestrator = orchestrator().await?;
     let mut manifest = manifest("toolset-egress", "shell");
     manifest.network.allowed_hosts = vec!["pypi.org".into()];
-    let err = orchestrator.create_env(&manifest).await.unwrap_err();
+    let err = orchestrator
+        .create_env(&manifest, Uuid::now_v7())
+        .await
+        .unwrap_err();
     let message = err.to_string();
     assert!(message.contains("selective egress"), "{message}");
     assert!(message.contains("pypi.org"), "{message}");
@@ -332,7 +336,7 @@ async fn unknown_toolsets_are_rejected_before_any_engine_call()
 -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let err = orchestrator
-        .create_env(&manifest("toolset-unknown", "cobol"))
+        .create_env(&manifest("toolset-unknown", "cobol"), Uuid::now_v7())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cobol"));
@@ -347,7 +351,7 @@ async fn unknown_toolsets_are_rejected_before_any_engine_call()
 async fn the_suite_sweep_spares_young_environments() -> aioverload_sandbox::SharedResult<()> {
     let orchestrator = orchestrator().await?;
     let record = orchestrator
-        .create_env(&manifest("toolset-sweep-guard", "shell"))
+        .create_env(&manifest("toolset-sweep-guard", "shell"), Uuid::now_v7())
         .await?;
     let swept = orchestrator
         .gc_sweep(std::time::Duration::from_secs(900))
