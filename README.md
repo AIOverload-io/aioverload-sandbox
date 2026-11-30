@@ -108,7 +108,7 @@ Everything else is iam's: the route registry (iam's `RouteRegistry` over this se
 
 One interim fail-closed rule: **delegated agent tokens are denied.** iam exposes no delegation-read route, so a foreign service cannot verify a delegation's revocation or expiry the way iam's own guard does through its store; a chain that cannot be verified is denied, never guessed at. The delegation round lifts this together with the ownership-attribute provider.
 
-Because the audit trail travels on the event bus and an unauditable allow is withdrawn, **`events.nats_url` is now required** — the daemon refuses to start without it. The guard's own configuration: `guard.iam_url` and `guard.token_public_key`, both mandatory, validated at startup with clear errors.
+Because the audit trail travels on the event bus and an unauditable allow is withdrawn, **`events.nats_url` is now required** — the daemon refuses to start without it. The guard's own configuration: `guard.iam_url` and `guard.token_public_key`, both mandatory, validated at startup with clear errors; plus `guard.iam_connect_timeout_ms` (default 2000) and `guard.iam_timeout_ms` (default 5000) — the per-request principal read fails fast against a hung iam (the read errors, the guard fails closed with `503`) instead of stalling every guarded request.
 
 ## The API (v0, unstable)
 

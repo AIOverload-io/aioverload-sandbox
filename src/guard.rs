@@ -55,6 +55,7 @@
 //! [`Principal`]: aioverload_iam::principal::Principal
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aioverload_iam::audit::AuditEvent;
 use aioverload_iam::token::TokenClaims;
@@ -692,29 +693,60 @@ fn parse_baseline(text: &str) -> SharedResult<Vec<aioverload_iam::policy::Policy
 /// from iam's source of truth for every decision, and iam audits the read
 /// like any other decision.
 pub struct IamPrincipalSource {
-    /// The HTTP client; timeouts keep a slow iam from stalling requests.
+    /// The HTTP client, built with the two timeouts below so a hung or
+    /// slow iam fails fast instead of stalling every guarded request.
     http: reqwest::Client,
     /// The iam API base URL, e.g. `http://127.0.0.1:8080`.
     base: reqwest::Url,
+    /// The connect timeout for every iam read — two seconds by
+    /// default, configurable as `guard.iam_connect_timeout_ms`.
+    connect_timeout: Duration,
+    /// The total timeout for every iam read — five seconds by default,
+    /// configurable as `guard.iam_timeout_ms`. On expiry the read
+    /// errors and the guard fails closed with `503`.
+    timeout: Duration,
 }
 
 impl IamPrincipalSource {
-    /// Builds the source for an iam API at `iam_url`.
+    /// Builds the source for an iam API at `iam_url`, with a
+    /// `connect_timeout` and a total `timeout` for every read. Both are
+    /// short by design (the daemon defaults to two and five seconds): a
+    /// hung iam fails fast per request — the read errors, the guard
+    /// fails closed with `503` — rather than stalling the request.
     ///
     /// # Errors
     ///
     /// Returns an error when the URL is invalid or the HTTP client cannot
     /// be built.
-    pub fn new(iam_url: &str) -> SharedResult<Self> {
+    pub fn new(iam_url: &str, connect_timeout: Duration, timeout: Duration) -> SharedResult<Self> {
         let mut base = reqwest::Url::parse(iam_url)
             .map_err(|e| format!("the configured iam URL `{iam_url}` is invalid: {e}"))?;
         base.path_segments_mut()
             .map_err(|_| format!("the configured iam URL `{iam_url}` is invalid"))?
             .pop_if_empty();
         let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
             .build()
             .map_err(|e| format!("failed to build the iam API client: {e}"))?;
-        Ok(IamPrincipalSource { http, base })
+        Ok(IamPrincipalSource {
+            http,
+            base,
+            connect_timeout,
+            timeout,
+        })
+    }
+
+    /// The connect timeout applied to every iam read.
+    #[must_use]
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// The total timeout applied to every iam read.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// The iam API base URL the source reads from.
@@ -967,7 +999,8 @@ mod tests {
     #[tokio::test]
     async fn fresh_principals_load_with_the_callers_token() -> SharedResult<()> {
         let (base, known, _, _) = mock_iam().await?;
-        let source = IamPrincipalSource::new(&base)?;
+        let source =
+            IamPrincipalSource::new(&base, Duration::from_secs(2), Duration::from_secs(5))?;
         let record = source
             .load(known, "a-bearer-token")
             .await?
@@ -986,7 +1019,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_principals_are_none_and_refusals_are_errors() -> SharedResult<()> {
         let (base, _, missing, refused) = mock_iam().await?;
-        let source = IamPrincipalSource::new(&base)?;
+        let source =
+            IamPrincipalSource::new(&base, Duration::from_secs(2), Duration::from_secs(5))?;
         assert!(
             source.load(missing, "a-bearer-token").await?.is_none(),
             "iam's 404 means no such principal"
@@ -1003,9 +1037,62 @@ mod tests {
     /// for observability.
     #[test]
     fn the_source_needs_a_valid_iam_url() {
-        assert!(IamPrincipalSource::new("not a url").is_err());
-        let source = IamPrincipalSource::new("http://127.0.0.1:8080/").unwrap();
+        assert!(
+            IamPrincipalSource::new("not a url", Duration::from_secs(2), Duration::from_secs(5))
+                .is_err()
+        );
+        let source = IamPrincipalSource::new(
+            "http://127.0.0.1:8080/",
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert_eq!(source.base().as_str(), "http://127.0.0.1:8080/");
+        assert_eq!(source.connect_timeout(), Duration::from_secs(2));
+        assert_eq!(source.timeout(), Duration::from_secs(5));
+    }
+
+    /// A hung iam fails fast: the read times out, the error names the
+    /// unreachable API, and the guard fails closed — never stalls.
+    #[tokio::test]
+    async fn a_hung_iam_fails_fast_per_request() -> SharedResult<()> {
+        use axum::Json;
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let id = Uuid::now_v7();
+        let app = axum::Router::new().route(
+            "/v0/principals/{id}",
+            axum::routing::get(move |Path(_): Path<Uuid>| async move {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                (
+                    axum::http::StatusCode::OK,
+                    Json(serde_json::json!({ "never": "reached" })),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let source = IamPrincipalSource::new(
+            &format!("http://{addr}"),
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+        )?;
+        let started = std::time::Instant::now();
+        let error = source.load(id, "a-bearer-token").await.unwrap_err();
+        assert!(
+            error.to_string().contains("the iam API is unreachable"),
+            "the timeout surfaces as an unreachable iam: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the hung read failed fast ({} ms), not stalled",
+            started.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     /// The committed Cedar artifacts load, cover every route action, and
@@ -1197,7 +1284,7 @@ mod tests {
         let state = Arc::new(GuardState::new(
             crate::openapi::contracts()?,
             TokenVerifier::from_public_key_b64(&public)?,
-            IamPrincipalSource::new(iam_base)?,
+            IamPrincipalSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
             authorizer,
             sink,
             public_routes(),

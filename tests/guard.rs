@@ -392,7 +392,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     let guard_state = Arc::new(guard::GuardState::new(
         aioverload_sandbox::openapi::contracts()?,
         guard::TokenVerifier::from_public_key_b64(&signing_public)?,
-        guard::IamPrincipalSource::new(&iam_base)?,
+        guard::IamPrincipalSource::new(&iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
         authorizer,
         audit,
         guard::public_routes(),

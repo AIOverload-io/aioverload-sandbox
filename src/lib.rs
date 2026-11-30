@@ -384,6 +384,10 @@ pub mod config {
     pub const DEFAULT_GC_MAX_AGE_SECS: u64 = 86_400;
     /// Default garbage-collection interval, in seconds (one hour).
     pub const DEFAULT_GC_INTERVAL_SECS: u64 = 3_600;
+    /// Default iam read connect timeout, in milliseconds (two seconds).
+    pub const DEFAULT_IAM_CONNECT_TIMEOUT_MS: u64 = 2_000;
+    /// Default iam read timeout, in milliseconds (five seconds).
+    pub const DEFAULT_IAM_TIMEOUT_MS: u64 = 5_000;
 
     /// The daemon's full configuration.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -477,6 +481,26 @@ pub mod config {
         /// leaves iam; this service verifies with the public half only.
         #[serde(default)]
         pub token_public_key: String,
+        /// Connect timeout for the per-request iam principal read, in
+        /// milliseconds ([`DEFAULT_IAM_CONNECT_TIMEOUT_MS`], two seconds).
+        /// A hung iam fails fast — the read errors, the guard fails
+        /// closed with `503` — instead of stalling the request forever.
+        #[serde(default = "default_iam_connect_timeout_ms")]
+        pub iam_connect_timeout_ms: u64,
+        /// Total timeout for the per-request iam principal read, in
+        /// milliseconds ([`DEFAULT_IAM_TIMEOUT_MS`], five seconds).
+        #[serde(default = "default_iam_timeout_ms")]
+        pub iam_timeout_ms: u64,
+    }
+
+    /// Field default: [`DEFAULT_IAM_CONNECT_TIMEOUT_MS`].
+    fn default_iam_connect_timeout_ms() -> u64 {
+        DEFAULT_IAM_CONNECT_TIMEOUT_MS
+    }
+
+    /// Field default: [`DEFAULT_IAM_TIMEOUT_MS`].
+    fn default_iam_timeout_ms() -> u64 {
+        DEFAULT_IAM_TIMEOUT_MS
     }
 
     /// Catalog entries layered on top of the built-ins.

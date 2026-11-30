@@ -112,7 +112,11 @@ async fn run(args: Args) -> SharedResult<()> {
         aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
     );
     let verifier = guard::TokenVerifier::from_public_key_b64(&config.guard.token_public_key)?;
-    let principals = guard::IamPrincipalSource::new(&config.guard.iam_url)?;
+    let principals = guard::IamPrincipalSource::new(
+        &config.guard.iam_url,
+        std::time::Duration::from_millis(config.guard.iam_connect_timeout_ms),
+        std::time::Duration::from_millis(config.guard.iam_timeout_ms),
+    )?;
     tracing::info!(
         iam = %config.guard.iam_url,
         token_public_key = verifier.public_key_b64(),
