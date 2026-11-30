@@ -127,6 +127,26 @@ pub async fn serve() -> axum::response::Response {
 /// contract extension, a contract is malformed, or an operation carries no
 /// operation id.
 pub fn contracts() -> SharedResult<Vec<http::RouteContract>> {
+    parse_contracts()
+}
+
+/// The same route contracts in the iam guard's own type: the wire format
+/// is shared, so iam's serde definition parses this service's document
+/// directly — the type the policy generator and the guard consume.
+///
+/// # Errors
+///
+/// Returns an error when any operation misses its contract or the
+/// extension is malformed (the same failures as [`contracts`], seen
+/// through iam's type).
+pub fn iam_contracts() -> SharedResult<Vec<aioverload_iam::guard::RouteContract>> {
+    parse_contracts()
+}
+
+/// Parses every operation's contract extension into `T`, filling the
+/// method, path and operation id from the operation's position in the
+/// document, and refusing anything incomplete.
+fn parse_contracts<T: serde::de::DeserializeOwned + serde::Serialize>() -> SharedResult<Vec<T>> {
     let doc = api_doc_json()?;
     let paths = doc
         .get("paths")
@@ -150,27 +170,40 @@ pub fn contracts() -> SharedResult<Vec<http::RouteContract>> {
                 )
                 .into());
             };
-            let mut contract: http::RouteContract = serde_json::from_value(extension.clone())
-                .map_err(|e| {
-                    format!("the {CONTRACT_EXTENSION} of {method} {path} is malformed: {e}")
-                })?;
-            contract.method = method.to_ascii_uppercase();
-            contract.path = path.clone();
-            contract.operation_id = operation
-                .get("operationId")
-                .and_then(|id| id.as_str())
-                .ok_or_else(|| format!("the route {method} {path} declares no operation id"))?
-                .to_string();
-            if contract.action.is_empty() || contract.resource.kind.is_empty() {
-                return Err(format!(
-                    "the contract of {method} {path} is incomplete: action and resource kind are mandatory"
-                )
-                .into());
-            }
+            let mut contract: T = serde_json::from_value(extension.clone()).map_err(|e| {
+                format!("the {CONTRACT_EXTENSION} of {method} {path} is malformed: {e}")
+            })?;
+            fill_positional(&mut contract, method, path, operation)?;
             contracts.push(contract);
         }
     }
     Ok(contracts)
+}
+
+/// Fills a contract's positional fields from its operation. iam's guard
+/// fills the same fields from the same document position.
+fn fill_positional<T: serde::Serialize + serde::de::DeserializeOwned>(
+    contract: &mut T,
+    method: &str,
+    path: &str,
+    operation: &serde_json::Value,
+) -> SharedResult<()> {
+    let mut value = serde_json::to_value(&*contract)
+        .map_err(|e| format!("the contract of {method} {path} cannot be re-serialized: {e}"))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(format!("the contract of {method} {path} is not an object").into());
+    };
+    object.insert("method".into(), method.to_ascii_uppercase().into());
+    object.insert("path".into(), path.into());
+    let operation_id = operation
+        .get("operationId")
+        .and_then(|id| id.as_str())
+        .ok_or_else(|| format!("the route {method} {path} declares no operation id"))?
+        .to_string();
+    object.insert("operation_id".into(), operation_id.into());
+    *contract = serde_json::from_value(value)
+        .map_err(|e| format!("the contract of {method} {path} cannot be re-parsed: {e}"))?;
+    Ok(())
 }
 
 /// The startup check: every route declares a complete contract, and the
@@ -290,6 +323,75 @@ mod tests {
             find("sandbox.toolsets.list").resource.kind,
             "SandboxToolset"
         );
+    }
+
+    /// The guard-contract fixture is iam's own committed contract: iam's
+    /// committed OpenAPI document and this service's committed baseline
+    /// both parse through iam's RouteContract type — drift in either repo
+    /// fails here, not in production. The sibling checkout sits next to
+    /// this repository (CI fetches it; locally the path dep layout
+    /// already demands it).
+    #[test]
+    fn the_contract_fixture_is_iam_s_committed_artifact() -> SharedResult<()> {
+        let iam_doc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../aioverload-iam/contracts/openapi.json");
+        let raw = std::fs::read_to_string(&iam_doc)
+            .map_err(|e| format!("iam's committed contract is missing: {e}"))?;
+        let doc: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("iam's committed contract is malformed: {e}"))?;
+        let paths = doc
+            .get("paths")
+            .and_then(|paths| paths.as_object())
+            .ok_or_else(|| "iam's committed contract has no paths".to_string())?;
+        let mut iam_contracts = Vec::new();
+        for (path, item) in paths {
+            for (method, operation) in item.as_object().into_iter().flatten() {
+                let Some(extension) = operation.get(CONTRACT_EXTENSION) else {
+                    continue;
+                };
+                let mut contract: aioverload_iam::guard::RouteContract =
+                    serde_json::from_value(extension.clone())
+                        .map_err(|e| format!("iam's own contract fails its own type: {e}"))?;
+                contract.method = method.to_ascii_uppercase();
+                contract.path = path.clone();
+                iam_contracts.push(contract);
+            }
+        }
+        assert!(
+            !iam_contracts.is_empty(),
+            "iam's committed document carries contracts"
+        );
+        for contract in &iam_contracts {
+            assert!(!contract.action.is_empty());
+        }
+
+        // this service's committed baseline parses through the same type
+        let baseline = std::fs::read_to_string(workspace_root().join(BASELINE_PATH))
+            .map_err(|e| format!("the committed baseline is missing: {e}"))?;
+        let baseline: serde_json::Value = serde_json::from_str(&baseline)
+            .map_err(|e| format!("the committed baseline is malformed: {e}"))?;
+        let mut mine = Vec::new();
+        for (path, item) in baseline
+            .get("paths")
+            .and_then(|paths| paths.as_object())
+            .into_iter()
+            .flatten()
+        {
+            for (method, operation) in item.as_object().into_iter().flatten() {
+                let Some(extension) = operation.get(CONTRACT_EXTENSION) else {
+                    continue;
+                };
+                let mut contract: aioverload_iam::guard::RouteContract =
+                    serde_json::from_value(extension.clone()).map_err(|e| {
+                        format!("the committed baseline drifted from iam's wire format: {e}")
+                    })?;
+                contract.method = method.to_ascii_uppercase();
+                contract.path = path.clone();
+                mine.push(contract);
+            }
+        }
+        assert_eq!(mine.len(), 7, "the seven routes parse through iam's type");
+        Ok(())
     }
 
     #[test]

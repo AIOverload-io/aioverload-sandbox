@@ -1,0 +1,260 @@
+{
+  "AiOverload": {
+    "commonTypes": {
+      "RequestContext": {
+        "type": "Record",
+        "attributes": {
+          "actor_id": {
+            "type": "String"
+          },
+          "actor_kind": {
+            "type": "String"
+          },
+          "source": {
+            "type": "String"
+          },
+          "method": {
+            "type": "String"
+          },
+          "path": {
+            "type": "String"
+          }
+        }
+      }
+    },
+    "entityTypes": {
+      "Human": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Machine": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Agent": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "SandboxEnv": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "SandboxToolset": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "sandbox.envs.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.envs.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.envs.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.envs.destroy": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.envs.exec": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.envs.files": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxEnv"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "sandbox.toolsets.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "SandboxToolset"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      }
+    }
+  }
+}
