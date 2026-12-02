@@ -33,6 +33,35 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
 
+  sqlx:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sandbox
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sandbox
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli@0.9.1
+      - name: Run the sandbox's migrations
+        run: sqlx migrate run --source migrations
+      - name: Check the committed offline cache
+        run: cargo sqlx prepare --check
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -54,8 +83,11 @@ jobs:
       # service containers, a real NATS for the lifecycle events, and the
       # guarded stack — real Postgres, real NATS, the iam server in
       # process; the hosted runners ship with Docker, so no extra setup is
-      # needed
+      # needed. The sqlx offline caches are committed (this crate's and
+      # iam's), so no DATABASE_URL is required at build time.
       - run: cargo test --locked
+        env:
+          SQLX_OFFLINE: "true"
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings

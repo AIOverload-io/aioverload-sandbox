@@ -298,6 +298,41 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     );
     let nats_url = format!("nats://127.0.0.1:{}", started[1].port);
 
+    // the sandbox's own database in the same Postgres container: one
+    // migration history per database, so the idempotence store never
+    // collides with iam's tables. Postgres resets connections while it
+    // initializes: retry the first real connection instead of sleeping a
+    // guessed delay.
+    let mut last = String::new();
+    let mut root_pool = None;
+    for _ in 0..60 {
+        match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&db_url)
+            .await
+        {
+            Ok(pool) => {
+                root_pool = Some(pool);
+                break;
+            }
+            Err(e) => {
+                last = e.to_string();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    let root_pool =
+        root_pool.ok_or_else(|| format!("Postgres never accepted a connection: {last}"))?;
+    sqlx::query("CREATE DATABASE sandbox_guard")
+        .execute(&root_pool)
+        .await?;
+    root_pool.close().await;
+    let sandbox_store = aioverload_sandbox::store::Store::connect_and_migrate(&format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/sandbox_guard",
+        started[0].port
+    ))
+    .await?;
+
     // --- the iam server, exactly the way its own api tests boot it -----
     use aioverload_iam_server::policy_gen;
     use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
@@ -430,7 +465,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     // guard before any handler logic — the anti-bypass proof
     let graft = axum::Router::<Arc<AppState>>::new()
         .route("/v0/undeclared", axum::routing::get(|| async { "never" }));
-    let app_state = Arc::new(AppState::new(orchestrator.clone(), events));
+    let app_state = Arc::new(AppState::new(orchestrator.clone(), events, sandbox_store));
     let sandbox_router = aioverload_sandbox::http::router_with_extra(app_state, guard_state, graft);
     let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let daemon_addr = daemon_listener.local_addr()?;
@@ -701,6 +736,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
                     .json(&aioverload_sandbox::http::ExecRequest {
                         cmd: vec!["true".into()],
                         working_dir: None,
+                        command_id: None,
                     })
                     .send()
                     .await?
@@ -748,6 +784,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     let foreign_authority = aioverload_iam::TokenAuthority::generate()?;
     let foreign = foreign_authority
         .issue(aioverload_iam::token::TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject: stack.admin.principal_id,
             kind: aioverload_iam::principal::PrincipalKind::Human,
             scopes: &[],
@@ -1065,6 +1103,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     let mismatched = stack
         .authority
         .issue(aioverload_iam::token::TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject: agent_b_id,
             kind: aioverload_iam::principal::PrincipalKind::Agent,
             scopes: &["events.sandbox".to_string()],
@@ -1104,6 +1144,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     let overscoped = stack
         .authority
         .issue(aioverload_iam::token::TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject: agent_id,
             kind: aioverload_iam::principal::PrincipalKind::Agent,
             scopes: &["events.sandbox".to_string(), "events.audit".to_string()],

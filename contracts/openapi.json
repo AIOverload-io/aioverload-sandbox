@@ -71,7 +71,20 @@
           "envs"
         ],
         "summary": "Creates an environment from a manifest.",
+        "description": "With `?env_id=`, the creation is get-or-create: the same id with the\nsame manifest and owner replays the stored record (`200`), different\ncontent is a `409`, and a redelivery while the creation is in flight\nelsewhere is a `409` too — retry it.",
         "operationId": "create_env",
+        "parameters": [
+          {
+            "name": "env_id",
+            "in": "query",
+            "description": "The caller-chosen environment id; absent, the daemon generates one\nand the call is a plain creation.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -83,6 +96,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Get-or-create replay: the environment already existed, its stored record returns verbatim",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvRecord"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The environment was created and is ready",
             "content": {
@@ -95,6 +118,16 @@
           },
           "403": {
             "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The id exists with a different manifest or owner, or its creation is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -206,6 +239,7 @@
           "envs"
         ],
         "summary": "Destroys an environment: network, containers and volumes.",
+        "description": "With `?command_id=`, the destroy is idempotent: a redelivery replays\nthe recorded success (`204`); without one it is the plain destroy. A\n`404` always means already gone.",
         "operationId": "destroy_env",
         "parameters": [
           {
@@ -217,11 +251,21 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "command_id",
+            "in": "query",
+            "description": "The caller's command id; absent, the destroy is not journaled.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
           "204": {
-            "description": "The environment is destroyed; nothing is left behind"
+            "description": "The environment is destroyed; nothing is left behind (replayed verbatim on redelivery)"
           },
           "403": {
             "description": "Denied by the guard",
@@ -234,7 +278,17 @@
             }
           },
           "404": {
-            "description": "No environment with this id",
+            "description": "No environment with this id — already gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The command id exists with a different request, or the destroy is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -295,7 +349,7 @@
         },
         "responses": {
           "200": {
-            "description": "The output stream: one ExecEvent JSON object per line",
+            "description": "The output stream: one ExecEvent JSON object per line — on a redelivered command_id, the stored output verbatim",
             "content": {
               "application/x-ndjson": {}
             }
@@ -312,6 +366,16 @@
           },
           "404": {
             "description": "No environment with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The command id exists with a different request, or the command is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -372,7 +436,7 @@
         },
         "responses": {
           "200": {
-            "description": "The copy result",
+            "description": "The copy result — on a redelivered command_id, the stored result verbatim",
             "content": {
               "application/json": {
                 "schema": {
@@ -393,6 +457,16 @@
           },
           "404": {
             "description": "No environment with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The command id exists with a different request, or the copy is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -531,11 +605,19 @@
       },
       "CopyFilesRequest": {
         "type": "object",
-        "description": "The file-copy request: direction plus the files (in) or paths (out).",
+        "description": "The file-copy request: direction plus the files (in) or paths (out),\nand the caller's idempotency id.",
         "required": [
           "direction"
         ],
         "properties": {
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The caller's command id: with it, the copy runs exactly once — a\nredelivery replays the stored result instead of re-copying."
+          },
           "direction": {
             "$ref": "#/components/schemas/CopyDirection",
             "description": "Which way the files travel."
@@ -869,7 +951,7 @@
       },
       "ExecRequest": {
         "type": "object",
-        "description": "The exec request: the command and where it runs.",
+        "description": "The exec request: the command, where it runs, and the caller's\nidempotency id.",
         "required": [
           "cmd"
         ],
@@ -880,6 +962,14 @@
               "type": "string"
             },
             "description": "The command and its arguments, e.g. `[\"uv\", \"--version\"]`."
+          },
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The caller's command id: with it, the exec runs exactly once — a\nredelivery replays the stored output instead of re-executing."
           },
           "working_dir": {
             "type": [

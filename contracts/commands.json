@@ -1,0 +1,300 @@
+{
+  "service": "sandbox",
+  "domain": "sandbox",
+  "version": "v0",
+  "kind": "env",
+  "stream": {
+    "name": "SANDBOX_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "sandbox.v0.env.*.cmd.>"
+    ],
+    "duplicate_window_seconds": 900
+  },
+  "commands": [
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.create",
+      "verb": "create",
+      "action": "sandbox.envs.create",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateEnvCommand",
+        "description": "The `create` command payload: the manifest, nothing else — the\nenvironment id is the subject's, the owner is the verified principal's.",
+        "type": "object",
+        "properties": {
+          "manifest": {
+            "description": "The environment manifest.",
+            "$ref": "#/$defs/Manifest"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "manifest"
+        ],
+        "$defs": {
+          "Manifest": {
+            "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n};\nmanifest.validate().unwrap();\n```",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Environment name: lowercase `[a-z0-9][a-z0-9-]`, at most 48 characters.",
+                "type": "string"
+              },
+              "owner": {
+                "description": "The principal that created the environment; the future IAM guard turns\nthis into the resource owner the Cedar policies check.",
+                "type": "string"
+              },
+              "toolsets": {
+                "description": "Toolset catalog ids to install, in order; the first one is the primary\ncontainer where [`crate::exec`] commands run by default.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "services": {
+                "description": "Attached-service catalog ids with their per-environment options.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/ServiceRequest"
+                },
+                "default": []
+              },
+              "limits": {
+                "description": "CPU, memory and process limits applied to every container of the\nenvironment.",
+                "$ref": "#/$defs/ResourceLimits",
+                "default": {
+                  "cpus": 2.0,
+                  "memory_mb": 2048,
+                  "pids": 512
+                }
+              },
+              "network": {
+                "description": "Network policy of the environment: no egress unless hosts are explicitly\nallowed.",
+                "$ref": "#/$defs/NetworkPolicy",
+                "default": {
+                  "allowed_hosts": []
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "owner",
+              "toolsets"
+            ]
+          },
+          "ServiceRequest": {
+            "description": "One attached service: the catalog id plus per-environment options.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Service catalog id, e.g. `postgres`.",
+                "type": "string"
+              },
+              "options": {
+                "description": "Options overriding the catalog entry defaults for this environment,\ne.g. `{\"database\": \"app\"}`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {}
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "id"
+            ]
+          },
+          "ResourceLimits": {
+            "description": "Resource limits applied to every container of the environment.",
+            "type": "object",
+            "properties": {
+              "cpus": {
+                "description": "CPU reservation in whole cores (1.0 is one core).",
+                "type": "number",
+                "format": "double",
+                "default": 2.0
+              },
+              "memory_mb": {
+                "description": "Memory reservation in MiB.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 2048
+              },
+              "pids": {
+                "description": "Maximum number of processes (kernel pids limit).",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 512
+              }
+            },
+            "additionalProperties": false
+          },
+          "NetworkPolicy": {
+            "description": "The network policy of an environment.\n\nThe default is **no egress**: the environment network is internal, so the\ncontainer engine itself enforces that nothing leaves. `allowed_hosts`\ndeclares the exceptions — see the module documentation of\n[`crate::orchestrator`] for what v0 does with them.",
+            "type": "object",
+            "properties": {
+              "allowed_hosts": {
+                "description": "Hosts the environment may reach; empty means no egress at all.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.exec",
+      "verb": "exec",
+      "action": "sandbox.envs.exec",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ExecCommand",
+        "description": "The `exec` command payload.",
+        "type": "object",
+        "properties": {
+          "cmd": {
+            "description": "The command and its arguments, e.g. `[\"uv\", \"--version\"]`.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "working_dir": {
+            "description": "Working directory inside the container; defaults to the workspace.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "cmd"
+        ]
+      }
+    },
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.copy-in",
+      "verb": "copy-in",
+      "action": "sandbox.envs.files",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CopyInCommand",
+        "description": "The `copy-in` command payload.",
+        "type": "object",
+        "properties": {
+          "files": {
+            "description": "The files to copy into the workspace.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/CommandFile"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "files"
+        ],
+        "$defs": {
+          "CommandFile": {
+            "description": "One file of a `copy-in` command, base64-encoded for the wire.",
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "Path relative to the workspace root.",
+                "type": "string"
+              },
+              "content_base64": {
+                "description": "The file contents, base64-encoded.",
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "content_base64"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.copy-out",
+      "verb": "copy-out",
+      "action": "sandbox.envs.files",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CopyOutCommand",
+        "description": "The `copy-out` command payload.",
+        "type": "object",
+        "properties": {
+          "paths": {
+            "description": "The workspace-relative paths to read back.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "paths"
+        ]
+      }
+    },
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.destroy",
+      "verb": "destroy",
+      "action": "sandbox.envs.destroy",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DestroyCommand",
+        "description": "The `destroy` command payload: empty — the subject names everything.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

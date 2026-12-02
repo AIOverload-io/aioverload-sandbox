@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The creation failed after the row was claimed: the failure is recorded\n-- and the next redelivery may take over and retry.\nUPDATE environments\nSET status = 'failed', error = $2, updated_at = now()\nWHERE env_id = $1 AND status = 'creating'\nRETURNING env_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f041fac6d9db3a3bd6c8e435c027a0393666e04400dc0435eb7889a67522553f"
+}

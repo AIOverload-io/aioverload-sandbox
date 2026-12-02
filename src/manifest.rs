@@ -56,7 +56,7 @@ const MAX_NAME_LEN: usize = 48;
 /// };
 /// manifest.validate().unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Environment name: lowercase `[a-z0-9][a-z0-9-]`, at most 48 characters.
@@ -81,7 +81,7 @@ pub struct Manifest {
 }
 
 /// One attached service: the catalog id plus per-environment options.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRequest {
     /// Service catalog id, e.g. `postgres`.
@@ -116,7 +116,7 @@ impl From<String> for ServiceRequest {
 }
 
 /// Resource limits applied to every container of the environment.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
     /// CPU reservation in whole cores (1.0 is one core).
@@ -161,7 +161,9 @@ impl Default for ResourceLimits {
 /// container engine itself enforces that nothing leaves. `allowed_hosts`
 /// declares the exceptions — see the module documentation of
 /// [`crate::orchestrator`] for what v0 does with them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
     /// Hosts the environment may reach; empty means no egress at all.

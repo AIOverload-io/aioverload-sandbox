@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The command failed after being claimed: transient failures are retried\n-- by the next redelivery, terminal ones replay as-is. Only an in-flight\n-- command may fail.\nUPDATE commands\nSET status = $2, error = $3, updated_at = now()\nWHERE command_id = $1 AND status = 'in_progress'\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2b511860194a81cc3e5abef75452b6e59e9aaa918899dd7e80c2254b835d8f6d"
+}

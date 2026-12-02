@@ -73,25 +73,41 @@ impl ExecRunner {
     pub fn new(docker: bollard::Docker) -> Self {
         ExecRunner { docker }
     }
+}
 
-    /// Runs a command in a container and streams its output through `sink`:
-    /// `stdout`/`stderr` events as the output arrives, then one final `exit`
-    /// event. The sink sees the exit event exactly once when the command
-    /// started successfully. `working_dir` is the command's directory inside
-    /// the container (the workspace is the natural default; the container
-    /// itself deliberately carries no working dir — see the orchestrator).
+/// A started exec instance: the explicit boundary between "nothing ran"
+/// (start failed — retrying is safe) and "the command may be running"
+/// (from here on, a failure leaves the outcome unknown). The idempotence
+/// layer ([`crate::ops`]) classifies failures on either side differently,
+/// so the boundary is part of the API.
+pub struct StartedExec {
+    /// The engine's exec instance id.
+    exec_id: String,
+    /// The attached output stream.
+    output: std::pin::Pin<
+        Box<
+            dyn futures::Stream<
+                    Item = Result<bollard::container::LogOutput, bollard::errors::Error>,
+                > + Send,
+        >,
+    >,
+}
+
+impl ExecRunner {
+    /// Starts a command in a container without streaming it yet: the
+    /// returned [`StartedExec`] is pumped to completion by
+    /// [`ExecRunner::pump`]. An error here means the command never ran.
     ///
     /// # Errors
     ///
-    /// Returns an error when the exec instance cannot be created or started;
-    /// output streamed before such an error still reached the sink.
-    pub async fn run(
+    /// Returns an error when the exec instance cannot be created or
+    /// started — nothing has executed.
+    pub async fn start(
         &self,
         container: &str,
         cmd: Vec<String>,
         working_dir: Option<&str>,
-        sink: tokio::sync::mpsc::Sender<ExecEvent>,
-    ) -> SharedResult<()> {
+    ) -> SharedResult<StartedExec> {
         use bollard::exec::CreateExecOptions;
         use bollard::exec::StartExecOptions;
 
@@ -116,12 +132,32 @@ impl ExecRunner {
             .await
             .map_err(|e| format!("failed to start the exec instance in {container}: {e}"))?;
 
-        let bollard::exec::StartExecResults::Attached { mut output, .. } = started else {
+        let bollard::exec::StartExecResults::Attached { output, .. } = started else {
             return Err(
                 format!("the exec instance in {container} detached instead of streaming").into(),
             );
         };
-        while let Some(chunk) = output.next().await {
+        Ok(StartedExec {
+            exec_id: exec.id,
+            output,
+        })
+    }
+
+    /// Streams a started exec to its end: `stdout`/`stderr` events as the
+    /// output arrives, then one final `exit` event. A failure here leaves
+    /// the command's outcome unknown — it started, and nothing can prove
+    /// how far it went.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the output stream or the exit-code poll
+    /// fails; output streamed before the error still reached the sink.
+    pub async fn pump(
+        &self,
+        mut started: StartedExec,
+        sink: tokio::sync::mpsc::Sender<ExecEvent>,
+    ) -> SharedResult<()> {
+        while let Some(chunk) = started.output.next().await {
             let chunk = chunk.map_err(|e| format!("failed to read exec output: {e}"))?;
             let event = match chunk {
                 bollard::container::LogOutput::StdOut { message } => ExecEvent::Stdout {
@@ -142,9 +178,31 @@ impl ExecRunner {
             }
         }
 
-        let exit_code = self.wait_exit(&exec.id).await?;
+        let exit_code = self.wait_exit(&started.exec_id).await?;
         let _ = sink.send(ExecEvent::Exit { code: exit_code }).await;
         Ok(())
+    }
+
+    /// Runs a command in a container and streams its output through `sink`:
+    /// `stdout`/`stderr` events as the output arrives, then one final `exit`
+    /// event. The sink sees the exit event exactly once when the command
+    /// started successfully. `working_dir` is the command's directory inside
+    /// the container (the workspace is the natural default; the container
+    /// itself deliberately carries no working dir — see the orchestrator).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exec instance cannot be created or started;
+    /// output streamed before such an error still reached the sink.
+    pub async fn run(
+        &self,
+        container: &str,
+        cmd: Vec<String>,
+        working_dir: Option<&str>,
+        sink: tokio::sync::mpsc::Sender<ExecEvent>,
+    ) -> SharedResult<()> {
+        let started = self.start(container, cmd, working_dir).await?;
+        self.pump(started, sink).await
     }
 
     /// Runs a command in the container's workspace and collects its streams

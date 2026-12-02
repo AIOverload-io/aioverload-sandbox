@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The creation succeeded: the record the API returned is stored for replay.\n-- Only the in-flight creation may complete (a deleted or reconciled row\n-- refuses the write, honestly).\nUPDATE environments\nSET status = 'ready', record = $2, error = NULL, updated_at = now()\nWHERE env_id = $1 AND status = 'creating'\nRETURNING env_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a66fc59839029aa0efcc91c78af34c5dbfae15db4494719c455824a6c6ee195d"
+}

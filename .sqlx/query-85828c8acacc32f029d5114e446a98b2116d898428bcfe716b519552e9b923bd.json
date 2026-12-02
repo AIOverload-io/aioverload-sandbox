@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The environment is gone (destroyed, or a replay found it vanished from\n-- the engine): the get-or-create row goes with it, so a later create of the\n-- same id starts fresh. Command rows stay — the journal is history.\nDELETE FROM environments\nWHERE env_id = $1\nRETURNING env_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "85828c8acacc32f029d5114e446a98b2116d898428bcfe716b519552e9b923bd"
+}

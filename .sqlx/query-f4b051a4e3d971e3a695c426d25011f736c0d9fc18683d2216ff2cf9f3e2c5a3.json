@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Atomic takeover of a retryable creation: a failed one, or one whose\n-- creator crashed (creating past its lease). Exactly one concurrent\n-- redelivery wins; the conditional update is the decision.\nUPDATE environments\nSET status = 'creating', error = NULL, updated_at = now(),\n    lease_until = now() + make_interval(secs => $2)\nWHERE env_id = $1\n  AND (status = 'failed' OR (status = 'creating' AND lease_until < now()))\nRETURNING env_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f4b051a4e3d971e3a695c426d25011f736c0d9fc18683d2216ff2cf9f3e2c5a3"
+}

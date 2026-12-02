@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "aioverload-events"
 version = "0.1.0"
-source = "git+https://github.com/AIOverload-io/aioverload-events.git#c71a935a34db2a26a2caf021087640886a6bd416"
+source = "git+https://github.com/AIOverload-io/aioverload-events.git#f121f35bbadbd4012553355321c6190167cda9ee"
 dependencies = [
  "aioverload-shared",
  "async-nats",
@@ -24,13 +24,14 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 
 [[package]]
 name = "aioverload-iam"
 version = "0.1.0"
-source = "git+https://github.com/AIOverload-io/aioverload-iam.git#29c1d5006657506fb546d1917e1aefbc6a52e85d"
+source = "git+https://github.com/AIOverload-io/aioverload-iam.git#b46255492cef0a096262149f8f7b9485479284b4"
 dependencies = [
  "aioverload-events",
  "aioverload-shared",
@@ -50,7 +51,7 @@ dependencies = [
 [[package]]
 name = "aioverload-iam-server"
 version = "0.1.0"
-source = "git+https://github.com/AIOverload-io/aioverload-iam.git#29c1d5006657506fb546d1917e1aefbc6a52e85d"
+source = "git+https://github.com/AIOverload-io/aioverload-iam.git#b46255492cef0a096262149f8f7b9485479284b4"
 dependencies = [
  "aioverload-events",
  "aioverload-iam",
@@ -76,6 +77,7 @@ dependencies = [
  "aioverload-iam",
  "aioverload-iam-server",
  "aioverload-shared",
+ "async-nats",
  "axum",
  "base64 0.22.1",
  "bollard",
@@ -85,8 +87,10 @@ dependencies = [
  "futures",
  "rand 0.9.5",
  "reqwest 0.12.28",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tar",
  "tokio",

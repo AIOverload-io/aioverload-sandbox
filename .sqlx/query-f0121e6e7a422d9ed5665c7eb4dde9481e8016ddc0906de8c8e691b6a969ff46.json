@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- First writer wins: exactly one concurrent begin inserts the creation row.\n-- The inserter owns the creation; everyone else reads the existing row.\nINSERT INTO environments (env_id, owner_id, manifest, manifest_hash, status, lease_until)\nVALUES ($1, $2, $3, $4, 'creating', now() + make_interval(secs => $5))\nON CONFLICT (env_id) DO NOTHING\nRETURNING env_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f0121e6e7a422d9ed5665c7eb4dde9481e8016ddc0906de8c8e691b6a969ff46"
+}

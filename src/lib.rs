@@ -74,6 +74,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod commands;
 pub mod events;
 pub mod exec;
 pub mod guard;
@@ -81,8 +82,10 @@ pub mod http;
 pub mod isolation;
 pub mod manifest;
 pub mod openapi;
+pub mod ops;
 pub mod orchestrator;
 pub mod services;
+pub mod store;
 pub mod toolsets;
 
 pub use aioverload_shared::SharedResult;
@@ -188,6 +191,25 @@ impl SandboxClient {
         parse_body(response).await
     }
 
+    /// Get-or-create with a caller-chosen id: the same id with the same
+    /// manifest replays the stored record (`200`), different content is a
+    /// `409` — redelivery-safe creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on conflict, rejection, or creation failure.
+    pub async fn create_env_with_id(
+        &self,
+        manifest: &manifest::Manifest,
+        env_id: uuid::Uuid,
+    ) -> SharedResult<orchestrator::EnvRecord> {
+        let mut url = self.url(&["v0", "envs"])?;
+        url.query_pairs_mut()
+            .append_pair("env_id", &env_id.to_string());
+        let response = self.response(self.http.post(url).json(manifest)).await?;
+        parse_body(response).await
+    }
+
     /// Lists every environment.
     ///
     /// # Errors
@@ -255,11 +277,29 @@ impl SandboxClient {
         env_id: uuid::Uuid,
         cmd: Vec<String>,
     ) -> SharedResult<Vec<exec::ExecEvent>> {
+        self.exec_events_with_id(env_id, cmd, None).await
+    }
+
+    /// The idempotent exec: with a `command_id`, the command runs exactly
+    /// once — a redelivery replays the stored events instead of
+    /// re-executing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on unknown environments, command-id conflicts, or
+    /// daemon failure.
+    pub async fn exec_events_with_id(
+        &self,
+        env_id: uuid::Uuid,
+        cmd: Vec<String>,
+        command_id: Option<uuid::Uuid>,
+    ) -> SharedResult<Vec<exec::ExecEvent>> {
         let url = self.url(&["v0", "envs", &env_id.to_string(), "exec"])?;
         let response = self
             .response(self.http.post(url).json(&http::ExecRequest {
                 cmd,
                 working_dir: None,
+                command_id,
             }))
             .await?;
         let body = response
@@ -286,12 +326,29 @@ impl SandboxClient {
         env_id: uuid::Uuid,
         files: Vec<http::FilePayload>,
     ) -> SharedResult<usize> {
+        self.copy_in_with_id(env_id, files, None).await
+    }
+
+    /// The idempotent copy-in: with a `command_id`, the copy runs exactly
+    /// once — a redelivery replays the stored count instead of re-copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on path escapes, command-id conflicts, or daemon
+    /// failure.
+    pub async fn copy_in_with_id(
+        &self,
+        env_id: uuid::Uuid,
+        files: Vec<http::FilePayload>,
+        command_id: Option<uuid::Uuid>,
+    ) -> SharedResult<usize> {
         let url = self.url(&["v0", "envs", &env_id.to_string(), "files"])?;
         let response = self
             .response(self.http.post(url).json(&http::CopyFilesRequest {
                 direction: http::CopyDirection::In,
                 files,
                 paths: Vec::new(),
+                command_id,
             }))
             .await?;
         let reply: http::CopyFilesResponse = parse_body(response).await?;
@@ -309,12 +366,29 @@ impl SandboxClient {
         env_id: uuid::Uuid,
         paths: Vec<String>,
     ) -> SharedResult<Vec<http::FilePayload>> {
+        self.copy_out_with_id(env_id, paths, None).await
+    }
+
+    /// The idempotent copy-out: with a `command_id`, a redelivery replays
+    /// the stored read — even if the environment changed the files since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on unknown environments, command-id conflicts, or
+    /// daemon failure.
+    pub async fn copy_out_with_id(
+        &self,
+        env_id: uuid::Uuid,
+        paths: Vec<String>,
+        command_id: Option<uuid::Uuid>,
+    ) -> SharedResult<Vec<http::FilePayload>> {
         let url = self.url(&["v0", "envs", &env_id.to_string(), "files"])?;
         let response = self
             .response(self.http.post(url).json(&http::CopyFilesRequest {
                 direction: http::CopyDirection::Out,
                 files: Vec::new(),
                 paths,
+                command_id,
             }))
             .await?;
         let reply: http::CopyFilesResponse = parse_body(response).await?;
@@ -328,6 +402,25 @@ impl SandboxClient {
     /// Returns an error when no environment with this id exists.
     pub async fn destroy_env(&self, env_id: uuid::Uuid) -> SharedResult<()> {
         let url = self.url(&["v0", "envs", &env_id.to_string()])?;
+        self.response(self.http.delete(url)).await?;
+        Ok(())
+    }
+
+    /// The idempotent destroy: a redelivery of the same `command_id`
+    /// replays the recorded success; a `404` always means already gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on unknown environments (already gone), command-id
+    /// conflicts, or daemon failure.
+    pub async fn destroy_env_with_id(
+        &self,
+        env_id: uuid::Uuid,
+        command_id: uuid::Uuid,
+    ) -> SharedResult<()> {
+        let mut url = self.url(&["v0", "envs", &env_id.to_string()])?;
+        url.query_pairs_mut()
+            .append_pair("command_id", &command_id.to_string());
         self.response(self.http.delete(url)).await?;
         Ok(())
     }
@@ -400,15 +493,81 @@ pub mod config {
         /// means the daemon runs without NATS.
         #[serde(default)]
         pub events: EventsConfig,
+        /// The idempotence store: get-or-create and the command journal.
+        #[serde(default)]
+        pub db: DbConfig,
         /// Garbage collection of abandoned environments.
         #[serde(default)]
         pub gc: GcConfig,
         /// The guard settings: the iam API and the token public key.
         #[serde(default)]
         pub guard: GuardConfig,
+        /// The NATS command face: guarded, idempotent environment commands.
+        #[serde(default)]
+        pub commands: CommandsConfig,
         /// Catalog entries layered on top of the built-ins (merged by id).
         #[serde(default)]
         pub catalogs: CatalogConfig,
+    }
+
+    /// The NATS command face configuration: the durable stream and the one
+    /// consumer group every instance shares (ADR-0016: one group per
+    /// command subject, ever).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CommandsConfig {
+        /// Whether the daemon serves the command face.
+        #[serde(default = "default_commands_enabled")]
+        pub enabled: bool,
+        /// The JetStream stream carrying the durable commands (WorkQueue).
+        #[serde(default = "default_commands_stream")]
+        pub stream: String,
+        /// The durable pull consumer name, shared by every instance.
+        #[serde(default = "default_commands_group")]
+        pub durable: String,
+    }
+
+    /// Field default: the command face serves by default.
+    fn default_commands_enabled() -> bool {
+        true
+    }
+
+    /// Field default: [`crate::commands::DEFAULT_STREAM`].
+    fn default_commands_stream() -> String {
+        crate::commands::DEFAULT_STREAM.to_string()
+    }
+
+    /// Field default: [`crate::commands::DEFAULT_GROUP`].
+    fn default_commands_group() -> String {
+        crate::commands::DEFAULT_GROUP.to_string()
+    }
+
+    impl Default for CommandsConfig {
+        fn default() -> Self {
+            CommandsConfig {
+                enabled: default_commands_enabled(),
+                stream: default_commands_stream(),
+                durable: default_commands_group(),
+            }
+        }
+    }
+
+    /// The idempotence store's database.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct DbConfig {
+        /// The connection URL, e.g. `postgres://user:pass@host:5432/sandbox`.
+        #[serde(default)]
+        pub url: String,
+    }
+
+    impl std::fmt::Debug for DbConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // the URL may carry credentials: never print them
+            f.debug_struct("DbConfig")
+                .field("url", &"(redacted)")
+                .finish()
+        }
     }
 
     /// Where the daemon serves.
@@ -548,6 +707,12 @@ pub mod config {
             if self.events.nats_url.is_none() {
                 return Err(
                     "events.nats_url is required: the guard's audit trail travels on the event bus, and an allow that cannot be audited is withdrawn"
+                        .into(),
+                );
+            }
+            if self.db.url.trim().is_empty() {
+                return Err(
+                    "db.url is required: idempotence is durable or it is nothing — the get-or-create record and the command journal live in Postgres"
                         .into(),
                 );
             }

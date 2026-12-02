@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The command ran: its result is stored for verbatim replay. Only an\n-- in-flight command may complete — a row reconciled while the executor was\n-- still running refuses the write, and the executor reports it honestly.\nUPDATE commands\nSET status = 'completed', result = $2, error = NULL, updated_at = now()\nWHERE command_id = $1 AND status = 'in_progress'\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bda1681cead71e7de05d9a96182ad2f44b5567ce7b989f68456a14dc4a9200f7"
+}

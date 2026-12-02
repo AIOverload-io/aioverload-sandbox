@@ -45,6 +45,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 
 use axum::Router;
+use axum::extract::Query;
 use axum::routing::get;
 use axum::routing::post;
 use base64::Engine;
@@ -59,9 +60,11 @@ use crate::events::EnvEvents;
 use crate::exec::ExecEvent;
 use crate::exec::WorkspaceFile;
 use crate::manifest::Manifest;
+use crate::ops;
 use crate::orchestrator::EnvRecord;
 use crate::orchestrator::EnvSummary;
 use crate::orchestrator::Orchestrator;
+use crate::store::Store;
 use crate::toolsets::ToolsetEntry;
 
 /// The shared API error body.
@@ -73,11 +76,15 @@ pub struct ErrorDto {
 }
 
 /// One API error mapped to a response: unknown environments are `404`,
-/// everything else `500` with the message.
+/// idempotence conflicts and in-flight duplicates are `409`, everything
+/// else `500` with the message.
 #[derive(Debug)]
 pub enum ApiError {
     /// No environment with this id exists.
     NotFound(String),
+    /// The id exists with different content, or another instance is
+    /// executing it right now.
+    Conflict(String),
     /// Any other failure, with its message.
     Internal(String),
 }
@@ -88,11 +95,26 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => {
                 (StatusCode::NOT_FOUND, Json(ErrorDto { error: message })).into_response()
             }
+            ApiError::Conflict(message) => {
+                (StatusCode::CONFLICT, Json(ErrorDto { error: message })).into_response()
+            }
             ApiError::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorDto { error: message }),
             )
                 .into_response(),
+        }
+    }
+}
+
+impl From<ops::OpsError> for ApiError {
+    fn from(error: ops::OpsError) -> Self {
+        match error {
+            ops::OpsError::NotFound(message) => ApiError::NotFound(message),
+            ops::OpsError::Conflict(message) | ops::OpsError::InProgress(message) => {
+                ApiError::Conflict(message)
+            }
+            ops::OpsError::Failed(message) => ApiError::Internal(message),
         }
     }
 }
@@ -116,15 +138,19 @@ pub struct AppState {
     pub orchestrator: Orchestrator,
     /// The lifecycle publisher.
     pub events: EnvEvents,
+    /// The durable idempotence store: get-or-create and the command
+    /// journal, shared by every face.
+    pub store: Store,
 }
 
 impl AppState {
     /// Assembles the state.
     #[must_use]
-    pub fn new(orchestrator: Orchestrator, events: EnvEvents) -> Self {
+    pub fn new(orchestrator: Orchestrator, events: EnvEvents, store: Store) -> Self {
         AppState {
             orchestrator,
             events,
+            store,
         }
     }
 }
@@ -170,16 +196,35 @@ fn env_id(raw: String) -> Result<Uuid, ApiError> {
         .map_err(|e| ApiError::NotFound(format!("no such environment: {raw} ({e})")))
 }
 
+/// The create query: the caller's idempotency id (ADR-0016 — creation ids
+/// are caller-generated so get-or-create can bind them durably).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CreateEnvParams {
+    /// The caller-chosen environment id; absent, the daemon generates one
+    /// and the call is a plain creation.
+    #[serde(default)]
+    pub env_id: Option<Uuid>,
+}
+
 /// Creates an environment from a manifest.
+///
+/// With `?env_id=`, the creation is get-or-create: the same id with the
+/// same manifest and owner replays the stored record (`200`), different
+/// content is a `409`, and a redelivery while the creation is in flight
+/// elsewhere is a `409` too — retry it.
 #[utoipa::path(
     post,
     path = "/v0/envs",
     operation_id = "create_env",
     tag = "envs",
+    params(CreateEnvParams),
     request_body = Manifest,
     responses(
         (status = 201, description = "The environment was created and is ready", body = EnvRecord),
+        (status = 200, description = "Get-or-create replay: the environment already existed, its stored record returns verbatim", body = EnvRecord),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The id exists with a different manifest or owner, or its creation is in flight on another instance", body = ErrorDto),
         (status = 500, description = "Creation failed; the partial environment was destroyed", body = ErrorDto),
     ),
     extensions(
@@ -200,6 +245,7 @@ fn env_id(raw: String) -> Result<Uuid, ApiError> {
 async fn create_env(
     State(state): State<Arc<AppState>>,
     Authenticated(caller): Authenticated,
+    Query(params): Query<CreateEnvParams>,
     Json(manifest): Json<Manifest>,
 ) -> Result<(StatusCode, Json<EnvRecord>), ApiError> {
     // The environment's platform owner is its creator — the principal
@@ -207,14 +253,24 @@ async fn create_env(
     // delegator: an environment an agent creates belongs to the
     // principal it acts for). Recorded on every resource's labels,
     // named by the attribute resolver at decision time.
-    let record = state
-        .orchestrator
-        .create_env(&manifest, caller.id)
-        .await
-        .map_err(map_error)?;
-    state.events.created(&record).await;
-    state.events.ready(&record).await;
-    Ok((StatusCode::CREATED, Json(record)))
+    let outcome = ops::create_env(
+        &state.store,
+        &state.orchestrator,
+        &manifest,
+        caller.id,
+        params.env_id,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let status = if outcome.was_executed() {
+        let record = outcome.into_inner();
+        state.events.created(&record).await;
+        state.events.ready(&record).await;
+        return Ok((StatusCode::CREATED, Json(record)));
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(outcome.into_inner())))
 }
 
 /// Lists running environments with owners and status.
@@ -276,16 +332,24 @@ async fn read_env(
 }
 
 /// Destroys an environment: network, containers and volumes.
+///
+/// With `?command_id=`, the destroy is idempotent: a redelivery replays
+/// the recorded success (`204`); without one it is the plain destroy. A
+/// `404` always means already gone.
 #[utoipa::path(
     delete,
     path = "/v0/envs/{id}",
     operation_id = "destroy_env",
     tag = "envs",
-    params(("id" = Uuid, Path, description = "The environment id")),
+    params(
+        ("id" = Uuid, Path, description = "The environment id"),
+        DestroyEnvParams,
+    ),
     responses(
-        (status = 204, description = "The environment is destroyed; nothing is left behind"),
-        (status = 404, description = "No environment with this id", body = ErrorDto),
+        (status = 204, description = "The environment is destroyed; nothing is left behind (replayed verbatim on redelivery)",),
+        (status = 404, description = "No environment with this id — already gone", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The command id exists with a different request, or the destroy is in flight on another instance", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -299,18 +363,29 @@ async fn read_env(
 async fn destroy_env(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(params): Query<DestroyEnvParams>,
 ) -> Result<StatusCode, ApiError> {
     let id = env_id(id)?;
-    state
-        .orchestrator
-        .destroy_env(id)
+    let outcome = ops::destroy(&state.store, &state.orchestrator, id, params.command_id)
         .await
-        .map_err(map_error)?;
-    state.events.destroyed(id, "destroyed by the API").await;
+        .map_err(ApiError::from)?;
+    if outcome.was_executed() {
+        state.events.destroyed(id, "destroyed by the API").await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The exec request: the command and where it runs.
+/// The destroy query: the caller's idempotency id.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DestroyEnvParams {
+    /// The caller's command id; absent, the destroy is not journaled.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
+}
+
+/// The exec request: the command, where it runs, and the caller's
+/// idempotency id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecRequest {
@@ -319,6 +394,10 @@ pub struct ExecRequest {
     /// Working directory inside the container; defaults to the workspace.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// The caller's command id: with it, the exec runs exactly once — a
+    /// redelivery replays the stored output instead of re-executing.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
 }
 
 /// Executes a command in the environment's primary container and streams
@@ -332,9 +411,10 @@ pub struct ExecRequest {
     params(("id" = Uuid, Path, description = "The environment id")),
     request_body = ExecRequest,
     responses(
-        (status = 200, description = "The output stream: one ExecEvent JSON object per line", content_type = "application/x-ndjson"),
+        (status = 200, description = "The output stream: one ExecEvent JSON object per line — on a redelivered command_id, the stored output verbatim", content_type = "application/x-ndjson"),
         (status = 404, description = "No environment with this id", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The command id exists with a different request, or the command is in flight on another instance", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -354,28 +434,81 @@ async fn exec_env(
     if request.cmd.is_empty() {
         return Err(ApiError::Internal("the command must not be empty".into()));
     }
-    let container = state
-        .orchestrator
-        .primary_container(id)
-        .await
-        .map_err(map_error)?;
-
-    let (sender, receiver) = tokio::sync::mpsc::channel::<ExecEvent>(64);
-    let runner = state.orchestrator.exec().clone();
-    let cmd = request.cmd;
-    let working_dir = request
-        .working_dir
-        .unwrap_or_else(|| crate::orchestrator::WORKSPACE_PATH.to_string());
-    tokio::spawn(async move {
-        if let Err(e) = runner
-            .run(&container, cmd, Some(&working_dir), sender.clone())
+    let Some(command_id) = request.command_id else {
+        // the pre-idempotence path: stream directly, nothing journaled
+        let container = state
+            .orchestrator
+            .primary_container(id)
             .await
-        {
-            tracing::warn!(error = %e, "the exec stream failed mid-flight");
-            let _ = sender.send(ExecEvent::Exit { code: -1 }).await;
-        }
-    });
+            .map_err(map_error)?;
+        let (sender, receiver) = tokio::sync::mpsc::channel::<ExecEvent>(64);
+        let runner = state.orchestrator.exec().clone();
+        let working_dir = request
+            .working_dir
+            .unwrap_or_else(|| crate::orchestrator::WORKSPACE_PATH.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = runner
+                .run(&container, request.cmd, Some(&working_dir), sender.clone())
+                .await
+            {
+                tracing::warn!(error = %e, "the exec stream failed mid-flight");
+                let _ = sender.send(ExecEvent::Exit { code: -1 }).await;
+            }
+        });
+        return Ok(ndjson_response(receiver));
+    };
 
+    // the idempotent path: everything that can fail before the first byte
+    // is decided here, so the statuses are real
+    let (sender, receiver) = tokio::sync::mpsc::channel::<ExecEvent>(64);
+    match ops::begin_exec(
+        &state.store,
+        &state.orchestrator,
+        id,
+        command_id,
+        request.cmd,
+        request.working_dir,
+    )
+    .await
+    .map_err(ApiError::from)?
+    {
+        ops::ExecPlan::Replay(outcome) => {
+            tokio::spawn(async move {
+                if !outcome.stdout.is_empty() {
+                    let _ = sender
+                        .send(ExecEvent::Stdout {
+                            text: String::from_utf8_lossy(&outcome.stdout).into_owned(),
+                        })
+                        .await;
+                }
+                if !outcome.stderr.is_empty() {
+                    let _ = sender
+                        .send(ExecEvent::Stderr {
+                            text: String::from_utf8_lossy(&outcome.stderr).into_owned(),
+                        })
+                        .await;
+                }
+                let _ = sender
+                    .send(ExecEvent::Exit {
+                        code: outcome.exit_code,
+                    })
+                    .await;
+            });
+        }
+        ops::ExecPlan::Fresh(fresh) => {
+            tokio::spawn(async move {
+                if let Err(e) = ops::run_fresh(fresh, Some(sender.clone())).await {
+                    tracing::warn!(error = %e, "the idempotent exec failed mid-flight");
+                    let _ = sender.send(ExecEvent::Exit { code: -1 }).await;
+                }
+            });
+        }
+    }
+    Ok(ndjson_response(receiver))
+}
+
+/// The NDJSON streaming response of an exec: one [`ExecEvent`] per line.
+fn ndjson_response(receiver: tokio::sync::mpsc::Receiver<ExecEvent>) -> Response {
     let stream = futures::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|event| {
             let mut line = serde_json::to_vec(&event).unwrap_or_default();
@@ -383,7 +516,7 @@ async fn exec_env(
             (Ok::<Vec<u8>, std::io::Error>(line), receiver)
         })
     });
-    Ok((
+    (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
@@ -391,7 +524,7 @@ async fn exec_env(
         ],
         axum::body::Body::from_stream(stream),
     )
-        .into_response())
+        .into_response()
 }
 
 /// The direction of a file copy.
@@ -414,7 +547,8 @@ pub struct FilePayload {
     pub content_base64: String,
 }
 
-/// The file-copy request: direction plus the files (in) or paths (out).
+/// The file-copy request: direction plus the files (in) or paths (out),
+/// and the caller's idempotency id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CopyFilesRequest {
@@ -426,6 +560,10 @@ pub struct CopyFilesRequest {
     /// For `out`: the workspace-relative paths to read back.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// The caller's command id: with it, the copy runs exactly once — a
+    /// redelivery replays the stored result instead of re-copying.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
 }
 
 /// The file-copy response.
@@ -449,9 +587,10 @@ pub struct CopyFilesResponse {
     params(("id" = Uuid, Path, description = "The environment id")),
     request_body = CopyFilesRequest,
     responses(
-        (status = 200, description = "The copy result", body = CopyFilesResponse),
+        (status = 200, description = "The copy result — on a redelivered command_id, the stored result verbatim", body = CopyFilesResponse),
         (status = 404, description = "No environment with this id", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The command id exists with a different request, or the copy is in flight on another instance", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -468,11 +607,6 @@ async fn copy_files(
     Json(request): Json<CopyFilesRequest>,
 ) -> Result<Json<CopyFilesResponse>, ApiError> {
     let id = env_id(id)?;
-    let container = state
-        .orchestrator
-        .primary_container(id)
-        .await
-        .map_err(map_error)?;
     match request.direction {
         CopyDirection::In => {
             let mut files = Vec::with_capacity(request.files.len());
@@ -485,24 +619,58 @@ async fn copy_files(
                     contents,
                 });
             }
-            let copied = state
-                .orchestrator
-                .exec()
-                .copy_in(&container, files)
-                .await
-                .map_err(map_error)?;
+            let copied = match request.command_id {
+                Some(command_id) => {
+                    ops::copy_in(&state.store, &state.orchestrator, id, command_id, files)
+                        .await
+                        .map_err(ApiError::from)?
+                        .into_inner()
+                }
+                None => {
+                    let container = state
+                        .orchestrator
+                        .primary_container(id)
+                        .await
+                        .map_err(map_error)?;
+                    state
+                        .orchestrator
+                        .exec()
+                        .copy_in(&container, files)
+                        .await
+                        .map_err(map_error)?
+                }
+            };
             Ok(Json(CopyFilesResponse {
                 copied: Some(copied),
                 files: Vec::new(),
             }))
         }
         CopyDirection::Out => {
-            let files = state
-                .orchestrator
-                .exec()
-                .copy_out(&container, request.paths)
+            let files = match request.command_id {
+                Some(command_id) => ops::copy_out(
+                    &state.store,
+                    &state.orchestrator,
+                    id,
+                    command_id,
+                    request.paths,
+                )
                 .await
-                .map_err(map_error)?;
+                .map_err(ApiError::from)?
+                .into_inner(),
+                None => {
+                    let container = state
+                        .orchestrator
+                        .primary_container(id)
+                        .await
+                        .map_err(map_error)?;
+                    state
+                        .orchestrator
+                        .exec()
+                        .copy_out(&container, request.paths)
+                        .await
+                        .map_err(map_error)?
+                }
+            };
             Ok(Json(CopyFilesResponse {
                 copied: None,
                 files: files

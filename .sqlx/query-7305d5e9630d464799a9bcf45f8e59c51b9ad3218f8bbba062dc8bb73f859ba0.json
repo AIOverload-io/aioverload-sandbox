@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- A transient failure is retryable: the redelivery takes the command over\n-- and re-runs it. Exactly one concurrent redelivery wins.\nUPDATE commands\nSET status = 'in_progress', error = NULL, updated_at = now(),\n    lease_until = now() + make_interval(secs => $2)\nWHERE command_id = $1 AND status = 'failed_transient'\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7305d5e9630d464799a9bcf45f8e59c51b9ad3218f8bbba062dc8bb73f859ba0"
+}

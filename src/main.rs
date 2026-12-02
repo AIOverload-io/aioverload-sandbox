@@ -89,6 +89,11 @@ async fn run(args: Args) -> SharedResult<()> {
         "connected to the container engine"
     );
 
+    // The idempotence store: get-or-create and the command journal are
+    // durable or they are nothing — the daemon refuses to serve without it.
+    let idem_store = aioverload_sandbox::store::Store::connect_and_migrate(&config.db.url).await?;
+    tracing::info!("the idempotence store is migrated and ready");
+
     // The event bus is mandatory now: lifecycle events and the guard's
     // audit trail both travel on it, and iam's subscriber persists this
     // service's audit events into the platform's queryable trail.
@@ -110,7 +115,7 @@ async fn run(args: Args) -> SharedResult<()> {
     store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(store));
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
-        aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
     );
     let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
     let read_timeouts = (
@@ -132,7 +137,7 @@ async fn run(args: Args) -> SharedResult<()> {
             verifier,
             principals,
             delegations,
-            authorizer,
+            authorizer.clone(),
             audit,
             guard::public_routes(),
         )
@@ -166,7 +171,52 @@ async fn run(args: Args) -> SharedResult<()> {
         None
     };
 
-    let state = Arc::new(AppState::new(orchestrator, events));
+    // The NATS command face (ADR-0013): the same guard discipline on the
+    // bus — proofs verify against iam's public key, delegation chains
+    // introspect over iam's API, Cedar decides on the committed baseline,
+    // decisions audit on the bus, and the R2 store arbitrates idempotence
+    // for both faces.
+    let command_tasks = if config.commands.enabled {
+        let command_guard = Arc::new(aioverload_sandbox::commands::assemble_guard(
+            guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
+            guard::IamDelegationSource::new(
+                &config.guard.iam_url,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            authorizer.clone(),
+            aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
+            idem_store.clone(),
+            orchestrator.clone(),
+            guard::SERVICE,
+        ));
+        let handler = Arc::new(aioverload_sandbox::commands::CommandHandler::new(
+            idem_store.clone(),
+            orchestrator.clone(),
+            events.clone(),
+        ));
+        // async-first (ADR-0013): the daemon serves the durable WorkQueue
+        // face; the core request-reply face exists for deployments that
+        // keep the command subjects out of every stream (see serve_core)
+        let durable = aioverload_sandbox::commands::serve_durable(
+            command_guard,
+            handler,
+            bus.clone(),
+            &config.commands.stream,
+            &config.commands.durable,
+        )
+        .await?;
+        tracing::info!(
+            stream = %config.commands.stream,
+            durable = %config.commands.durable,
+            "serving the NATS command face"
+        );
+        Some(durable)
+    } else {
+        None
+    };
+
+    let state = Arc::new(AppState::new(orchestrator, events, idem_store));
     let router = aioverload_sandbox::http::router(state, guard_state);
 
     let listener = tokio::net::TcpListener::bind(&config.http.bind)
@@ -181,6 +231,13 @@ async fn run(args: Args) -> SharedResult<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| format!("the environment API server failed: {e}"))?;
+
+    // stop the command face: an interrupted command stays reserved until
+    // its lease and is then reconciled honestly by the store — aborting
+    // the serve loop is the documented stop
+    if let Some(durable) = command_tasks {
+        durable.abort();
+    }
 
     // stop the garbage collector cleanly: signal it, then wait until any
     // in-flight sweep has finished — never abort one mid-destroy

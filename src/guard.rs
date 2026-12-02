@@ -1135,6 +1135,8 @@ mod tests {
 
         let subject = Uuid::now_v7();
         let issued = authority.issue(TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject,
             kind: PrincipalKind::Human,
             scopes: &["events.sandbox".into()],
@@ -1162,6 +1164,8 @@ mod tests {
         let delegator = Uuid::now_v7();
         let delegation = Uuid::now_v7();
         let issued = authority.issue(TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject: Uuid::now_v7(),
             kind: PrincipalKind::Agent,
             scopes: &[],
@@ -1191,6 +1195,8 @@ mod tests {
         // signed by a different authority
         let authority = TokenAuthority::generate()?;
         let issued = authority.issue(TokenRequest {
+            audience: None,
+            payload_hash: None,
             subject: Uuid::now_v7(),
             kind: PrincipalKind::Machine,
             scopes: &[],
@@ -1645,6 +1651,8 @@ mod tests {
         let token_for = |id: Uuid| -> SharedResult<String> {
             Ok(authority
                 .issue(aioverload_iam::token::TokenRequest {
+                    audience: None,
+                    payload_hash: None,
                     subject: id,
                     kind: aioverload_iam::principal::PrincipalKind::Human,
                     scopes: &[],
@@ -1724,6 +1732,8 @@ mod tests {
         // know: the chain cannot be verified, so it is denied fail-closed
         let delegated = authority
             .issue(aioverload_iam::token::TokenRequest {
+                audience: None,
+                payload_hash: None,
                 subject: admin,
                 kind: aioverload_iam::principal::PrincipalKind::Agent,
                 scopes: &["events.sandbox".to_string()],
@@ -1757,6 +1767,8 @@ mod tests {
         let foreign = TokenAuthority::generate()?;
         let forged = foreign
             .issue(aioverload_iam::token::TokenRequest {
+                audience: None,
+                payload_hash: None,
                 subject: admin,
                 kind: aioverload_iam::principal::PrincipalKind::Human,
                 scopes: &[],
@@ -1979,6 +1991,8 @@ mod tests {
          -> SharedResult<String> {
             Ok(authority
                 .issue(aioverload_iam::token::TokenRequest {
+                    audience: None,
+                    payload_hash: None,
                     subject,
                     kind: aioverload_iam::principal::PrincipalKind::Agent,
                     scopes,
@@ -2214,6 +2228,8 @@ mod tests {
         ) -> SharedResult<(reqwest::StatusCode, serde_json::Value)> {
             let token = authority
                 .issue(aioverload_iam::token::TokenRequest {
+                    audience: None,
+                    payload_hash: None,
                     subject,
                     kind: aioverload_iam::principal::PrincipalKind::Human,
                     scopes: &[],
@@ -2331,6 +2347,8 @@ mod tests {
         let (state, authority) = test_guard(&iam_base, Arc::new(FailingSink), None).await?;
         let token = authority
             .issue(aioverload_iam::token::TokenRequest {
+                audience: None,
+                payload_hash: None,
                 subject: admin,
                 kind: aioverload_iam::principal::PrincipalKind::Human,
                 scopes: &[],
