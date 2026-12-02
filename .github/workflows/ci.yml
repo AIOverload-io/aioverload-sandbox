@@ -1,11 +1,7 @@
-# Prerequisites: the sibling crates AIOverload-io/aioverload-shared,
-# AIOverload-io/aioverload-events AND AIOverload-io/aioverload-iam must
-# exist on the GitHub remote (their mains pushed) before this repository's
-# CI can pass — the crate depends on all three through path dependencies
-# and every job checks them out next to this one. Push order: shared
-# first, then events, then iam, then sandbox. If the org repositories are
-# private, those sibling checkouts additionally need a GitHub App token
-# (the same pattern the release-plz credentials use).
+# The siblings (aioverload-shared, aioverload-events, aioverload-iam) are
+# consumed as git dependencies (public remotes), so no job needs a sibling
+# checkout for Cargo — except the test job, which keeps the aioverload-iam
+# checkout purely as a filesystem fixture (see that job's comment).
 
 name: ci
 
@@ -22,30 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # The crate depends on its siblings aioverload-shared,
-      # aioverload-events and aioverload-iam through path dependencies
-      # (and the guard tests read iam's committed contracts); CI fetches
-      # all three next to this checkout, mirroring the local layout. If
-      # the org repos are private, these checkouts need a GitHub App
-      # token at push time (the same pattern the release-plz credentials
-      # use) — to be configured when the repos are pushed.
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-shared
-          path: shared-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-events
-          path: events-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-iam
-          path: iam-checkout
-      - name: Place the sibling crates next to this checkout
-        run: |
-          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
-          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
-          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -55,24 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # Sibling crate checkouts — see the note in the fmt job.
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-shared
-          path: shared-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-events
-          path: events-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-iam
-          path: iam-checkout
-      - name: Place the sibling crates next to this checkout
-        run: |
-          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
-          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
-          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -83,24 +37,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # Sibling crate checkouts — see the note in the fmt job.
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-shared
-          path: shared-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-events
-          path: events-checkout
+      # Cargo resolves aioverload-iam as a git dependency — but the unit
+      # test `the_contract_fixture_is_iam_s_committed_artifact` reads
+      # iam's committed contract from the sibling checkout
+      # (../aioverload-iam/contracts/openapi.json), a filesystem fixture.
+      # Only the test job needs that checkout; the other jobs neither run
+      # the test nor read the fixture.
       - uses: actions/checkout@v5
         with:
           repository: AIOverload-io/aioverload-iam
           path: iam-checkout
-      - name: Place the sibling crates next to this checkout
-        run: |
-          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
-          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
-          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
+      - name: Place the iam fixture next to this checkout
+        run: mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: Swatinem/rust-cache@v2
       # integration tests drive real Docker through bollard: toolset and
       # service containers, a real NATS for the lifecycle events, and the
@@ -116,24 +64,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # Sibling crate checkouts — see the note in the fmt job.
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-shared
-          path: shared-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-events
-          path: events-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-iam
-          path: iam-checkout
-      - name: Place the sibling crates next to this checkout
-        run: |
-          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
-          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
-          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - name: Audit the dependency tree
         uses: taiki-e/install-action@v2
         with:

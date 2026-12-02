@@ -139,7 +139,7 @@ The crate is instrumented with the `tracing` re-exported by `aioverload-shared` 
 
 ## Builds
 
-The crate depends on its siblings through path dependencies (`../aioverload-shared`, `../aioverload-events`), so all three repositories must sit side by side locally — CI fetches the siblings and places them next to the checkout. Git dependencies replace the paths once the repositories are pushed.
+The crate consumes its siblings as git dependencies (the `AIOverload-io` public remotes). One exception: the unit test `the_contract_fixture_is_iam_s_committed_artifact` reads iam's committed contract from a sibling `aioverload-iam` checkout (`../aioverload-iam/contracts/openapi.json`), so that one repository must still sit side by side for `cargo test` — CI's test job fetches it; nothing else needs any checkout.
 
 Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io publishing); the crate is consumed as a git dependency, never from crates.io.
 

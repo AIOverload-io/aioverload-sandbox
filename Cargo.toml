@@ -7,9 +7,9 @@ license = "Apache-2.0"
 description = "Agent sandbox for AiOverload: container environments driven by declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, and the guarded environment API."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
-aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
-aioverload-iam = { version = "0.1.0", path = "../aioverload-iam/iam" }
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git" }
+aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
+aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 axum = { version = "0.8", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
@@ -27,7 +27,7 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",

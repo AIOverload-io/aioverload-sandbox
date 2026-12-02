@@ -1,11 +1,6 @@
-# Prerequisites: the sibling crates AIOverload-io/aioverload-shared,
-# AIOverload-io/aioverload-events AND AIOverload-io/aioverload-iam must
-# exist on the GitHub remote (their mains pushed) before this repository's
-# release-plz can pass — the crate depends on all three through path
-# dependencies and the job checks them out next to this one. Push order:
-# shared first, then events, then iam, then sandbox. If the org
-# repositories are private, those sibling checkouts additionally need a
-# GitHub App token (the same pattern the release-plz credentials use).
+# The siblings (aioverload-shared, aioverload-events, aioverload-iam) are
+# consumed as git dependencies (public remotes), so release-plz needs no
+# sibling checkouts — cargo fetches them like any other dependencies.
 
 name: release-plz
 
@@ -31,29 +26,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      # The crate depends on its siblings aioverload-shared,
-      # aioverload-events and aioverload-iam through path dependencies;
-      # release-plz parses the manifest, so all three must sit next to
-      # this checkout. If the org repos are private, these checkouts need
-      # a GitHub App token at push time (the same pattern the release-plz
-      # credentials use) — to be configured when the repos are pushed.
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-shared
-          path: shared-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-events
-          path: events-checkout
-      - uses: actions/checkout@v5
-        with:
-          repository: AIOverload-io/aioverload-iam
-          path: iam-checkout
-      - name: Place the sibling crates next to this checkout
-        run: |
-          mv "$GITHUB_WORKSPACE/shared-checkout" "$GITHUB_WORKSPACE/../aioverload-shared"
-          mv "$GITHUB_WORKSPACE/events-checkout" "$GITHUB_WORKSPACE/../aioverload-events"
-          mv "$GITHUB_WORKSPACE/iam-checkout" "$GITHUB_WORKSPACE/../aioverload-iam"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The org policy forbids the built-in GITHUB_TOKEN from opening PRs, so

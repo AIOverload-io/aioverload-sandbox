@@ -336,8 +336,9 @@ mod tests {
     /// committed OpenAPI document and this service's committed baseline
     /// both parse through iam's RouteContract type — drift in either repo
     /// fails here, not in production. The sibling checkout sits next to
-    /// this repository (CI fetches it; locally the path dep layout
-    /// already demands it).
+    /// this repository (CI's test job fetches it; locally it must sit
+    /// side by side for `cargo test` — the git dependency alone does not
+    /// provide the file).
     #[test]
     fn the_contract_fixture_is_iam_s_committed_artifact() -> SharedResult<()> {
         let iam_doc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -14,6 +14,7 @@ dependencies = [
 [[package]]
 name = "aioverload-events"
 version = "0.1.0"
+source = "git+https://github.com/AIOverload-io/aioverload-events.git#c71a935a34db2a26a2caf021087640886a6bd416"
 dependencies = [
  "aioverload-shared",
  "async-nats",
@@ -29,6 +30,7 @@ dependencies = [
 [[package]]
 name = "aioverload-iam"
 version = "0.1.0"
+source = "git+https://github.com/AIOverload-io/aioverload-iam.git#29c1d5006657506fb546d1917e1aefbc6a52e85d"
 dependencies = [
  "aioverload-events",
  "aioverload-shared",
@@ -48,6 +50,7 @@ dependencies = [
 [[package]]
 name = "aioverload-iam-server"
 version = "0.1.0"
+source = "git+https://github.com/AIOverload-io/aioverload-iam.git#29c1d5006657506fb546d1917e1aefbc6a52e85d"
 dependencies = [
  "aioverload-events",
  "aioverload-iam",
@@ -95,6 +98,7 @@ dependencies = [
 [[package]]
 name = "aioverload-shared"
 version = "0.1.0"
+source = "git+https://github.com/AIOverload-io/aioverload-shared.git#2fe2bba75e802e4347f9782e1aa313f174af2b8f"
 dependencies = [
  "clap",
  "figment",
