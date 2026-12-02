@@ -15,8 +15,9 @@
 //! 6. the platform guard arms: tokens verify against iam's public key,
 //!    fresh principals are read from the iam API with the caller's own
 //!    token, and Cedar decides against the committed baseline;
-//! 7. the label-based garbage collector starts; the API serves with graceful
-//!    shutdown on Ctrl-C.
+//! 7. the label-based garbage collector starts — one sweep immediately,
+//!    then one per configured interval, stopped cleanly at shutdown; the
+//!    API serves with graceful shutdown on Ctrl-C.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,31 +141,30 @@ async fn run(args: Args) -> SharedResult<()> {
         .attributes(Some(Arc::new(orchestrator.clone()))),
     );
 
-    if config.gc.interval_secs > 0 {
+    // The label-based garbage collector: one sweep at startup — a crashed
+    // predecessor's environments are reclaimed without waiting a full
+    // interval — then one sweep per interval. The loop is strictly
+    // sequential, so no sweep ever runs concurrently with another, and the
+    // shutdown signal is only acted on between sweeps, never mid-destroy.
+    let gc = if config.gc.interval_secs > 0 {
         let gc_orchestrator = orchestrator.clone();
         let max_age = Duration::from_secs(config.gc.max_age_secs);
-        tokio::spawn(async move {
-            let interval = Duration::from_secs(
-                // a sane floor so a misconfigured tiny interval cannot spin
-                config.gc.interval_secs.max(1),
-            );
+        // a sane floor so a misconfigured tiny interval cannot spin
+        let interval = Duration::from_secs(config.gc.interval_secs.max(1));
+        let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            sweep(&gc_orchestrator, max_age).await;
             loop {
-                tokio::time::sleep(interval).await;
-                match gc_orchestrator.gc_sweep(max_age).await {
-                    Ok(destroyed) if !destroyed.is_empty() => {
-                        tracing::info!(
-                            count = destroyed.len(),
-                            "garbage-collected abandoned environments"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "the garbage-collection sweep failed")
-                    }
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => sweep(&gc_orchestrator, max_age).await,
+                    _ = stopping.changed() => break,
                 }
             }
         });
-    }
+        Some((shutdown, handle))
+    } else {
+        None
+    };
 
     let state = Arc::new(AppState::new(orchestrator, events));
     let router = aioverload_sandbox::http::router(state, guard_state);
@@ -181,7 +181,32 @@ async fn run(args: Args) -> SharedResult<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| format!("the environment API server failed: {e}"))?;
+
+    // stop the garbage collector cleanly: signal it, then wait until any
+    // in-flight sweep has finished — never abort one mid-destroy
+    if let Some((shutdown, handle)) = gc {
+        let _ = shutdown.send(true);
+        if let Err(e) = handle.await {
+            tracing::warn!(error = %e, "the garbage collector did not stop cleanly");
+        }
+    }
     Ok(())
+}
+
+/// One garbage-collection sweep, honestly logged: what the sweep reports
+/// destroyed is destroyed; a failure is a warning, retried by the next
+/// sweep.
+async fn sweep(orchestrator: &Orchestrator, max_age: Duration) {
+    match orchestrator.gc_sweep(max_age).await {
+        Ok(destroyed) if !destroyed.is_empty() => {
+            tracing::info!(
+                count = destroyed.len(),
+                "garbage-collected abandoned environments"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "the garbage-collection sweep failed"),
+    }
 }
 
 /// Resolves when the process receives Ctrl-C (or SIGTERM): the API drains

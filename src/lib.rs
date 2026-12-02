@@ -436,6 +436,7 @@ pub mod config {
     }
 
     /// Garbage collection of abandoned environments (label-based sweep).
+    /// The daemon sweeps once at startup, then every `interval_secs`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct GcConfig {
@@ -443,7 +444,8 @@ pub mod config {
         /// seconds.
         #[serde(default = "default_gc_max_age")]
         pub max_age_secs: u64,
-        /// How often the sweep runs, in seconds; `0` disables it.
+        /// How often the sweep runs, in seconds; `0` disables it (the
+        /// startup sweep included).
         #[serde(default = "default_gc_interval")]
         pub interval_secs: u64,
     }

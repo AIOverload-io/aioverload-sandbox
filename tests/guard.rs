@@ -900,28 +900,37 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         );
     }
     // the delegated-agent denial lands on the trail with its reason —
-    // query iam's page for the raw entries once more
+    // query iam's page for the raw entries. It is the last event this
+    // service published, so the trail poll above can break before iam's
+    // subscriber persisted it: poll here too instead of querying once.
     {
-        let response = reqwest::Client::new()
-            .get(format!("{iam_base}/v0/audit?kind=deny&limit=500"))
-            .bearer_auth(&stack.admin.token)
-            .send()
-            .await?;
-        let page: Value = response.json().await?;
-        let named = page["entries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry["source"].as_str() == Some(guard::SERVICE)
-                    && entry["action"].as_str() == Some("sandbox.envs.list")
-                    && entry["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("no policy permits"))
-                    && entry["context"]["delegation_id"]
-                        .as_str()
-                        .is_some_and(|id| id == minted["delegation_id"].as_str().unwrap_or(""))
-            });
+        let mut named = false;
+        for _ in 0..20 {
+            let response = reqwest::Client::new()
+                .get(format!("{iam_base}/v0/audit?kind=deny&limit=500"))
+                .bearer_auth(&stack.admin.token)
+                .send()
+                .await?;
+            let page: Value = response.json().await?;
+            named = page["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| {
+                    entry["source"].as_str() == Some(guard::SERVICE)
+                        && entry["action"].as_str() == Some("sandbox.envs.list")
+                        && entry["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains("no policy permits"))
+                        && entry["context"]["delegation_id"]
+                            .as_str()
+                            .is_some_and(|id| id == minted["delegation_id"].as_str().unwrap_or(""))
+                });
+            if named {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         assert!(
             named,
             "the trail carries the delegated list deny with the delegation record it rode"

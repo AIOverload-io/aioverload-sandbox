@@ -828,11 +828,20 @@ impl Orchestrator {
     }
 
     /// Destroys an environment: every labeled container, every labeled
-    /// volume, and the network. Nothing is left behind.
+    /// volume, and the network. Nothing is left behind silently.
+    ///
+    /// Removal is best-effort across resources — one stuck volume does not
+    /// spare the containers — but honest about the outcome: any removal
+    /// that failed is reported, so the caller (the garbage collector above
+    /// all) never counts a partially destroyed environment as gone. A
+    /// resource that vanished mid-destroy (a concurrent destroy) is not a
+    /// failure; destroying an already-gone environment is.
     ///
     /// # Errors
     ///
-    /// Returns an error when no environment with this id exists.
+    /// Returns an error when no environment with this id exists, or when
+    /// any resource could not be removed — the environment is then only
+    /// partially destroyed and a later sweep retries it.
     pub async fn destroy_env(&self, env_id: Uuid) -> SharedResult<()> {
         let span = tracing::info_span!("sandbox.destroy_env", env_id = %env_id);
         async {
@@ -850,6 +859,7 @@ impl Orchestrator {
                     return Err(format!("no such environment: {env_id}").into());
                 }
             }
+            let mut failures = Vec::new();
             for summary in containers {
                 let Some(name) = summary
                     .names
@@ -859,8 +869,10 @@ impl Orchestrator {
                 else {
                     continue;
                 };
-                if let Err(e) = self.remove_container(&name).await {
-                    tracing::warn!(error = %e, "failed to remove a container during destroy");
+                if let Err(e) = self.remove_container(&name).await
+                    && !vanished(&e.to_string())
+                {
+                    failures.push(format!("container {name}: {e}"));
                 }
             }
             for volume in volumes {
@@ -868,16 +880,26 @@ impl Orchestrator {
                     .docker
                     .remove_volume(&volume, Some(RemoveVolumeOptionsBuilder::default().build()))
                     .await
+                    && !vanished(&e.to_string())
                 {
-                    tracing::warn!(error = %e, "failed to remove a volume during destroy");
+                    failures.push(format!("volume {volume}: {e}"));
                 }
             }
             if let Err(e) = self.docker.remove_network(&network).await
-                && !e.to_string().contains("not found")
+                && !vanished(&e.to_string())
             {
-                tracing::warn!(error = %e, "failed to remove the network during destroy");
+                failures.push(format!("network {network}: {e}"));
             }
-            Ok(())
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the environment {env_id} was only partially destroyed ({}); \
+                     the next sweep retries it",
+                    failures.join("; ")
+                )
+                .into())
+            }
         }
         .instrument(span)
         .await
@@ -1058,7 +1080,12 @@ impl Orchestrator {
     /// Garbage-collects abandoned environments: every managed environment
     /// whose creation time is older than `older_than` is destroyed —
     /// environments left behind by crashed daemons included, found purely by
-    /// label.
+    /// label. Discovery covers containers, networks *and* volumes, so a
+    /// leftover volume whose containers and network are already gone is
+    /// still reclaimed instead of leaking forever.
+    ///
+    /// The returned list is honest: an environment whose destruction fails
+    /// is logged and left out of it, so a later sweep retries it.
     ///
     /// # Errors
     ///
@@ -1082,6 +1109,40 @@ impl Orchestrator {
             .map_err(|e| format!("failed to list networks: {e}"))?
         {
             let labels = network.labels.clone().unwrap_or_default();
+            if !labels
+                .get(isolation::LABEL_MANAGED)
+                .is_some_and(|v| v == "true")
+            {
+                continue;
+            }
+            let (Some(env_id), Some(created)) = (
+                labels
+                    .get(isolation::LABEL_ENV)
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+                labels
+                    .get(isolation::LABEL_CREATED)
+                    .and_then(|raw| raw.parse().ok()),
+            ) else {
+                continue;
+            };
+            env_ids
+                .entry(env_id)
+                .and_modify(|c| *c = (*c).min(created))
+                .or_insert(created);
+        }
+        let options = ListVolumesOptionsBuilder::default().build();
+        let volumes = self
+            .docker
+            .list_volumes(Some(options))
+            .await
+            .map_err(|e| format!("failed to list volumes: {e}"))?;
+        for Volume { labels, .. } in volumes.volumes.unwrap_or_default() {
+            if !labels
+                .get(isolation::LABEL_MANAGED)
+                .is_some_and(|v| v == "true")
+            {
+                continue;
+            }
             let (Some(env_id), Some(created)) = (
                 labels
                     .get(isolation::LABEL_ENV)
@@ -1099,10 +1160,18 @@ impl Orchestrator {
         }
         let mut destroyed = Vec::new();
         for (env_id, created) in env_ids {
-            if created <= cutoff
-                && let Ok(()) = self.destroy_env(env_id).await
-            {
-                destroyed.push(env_id);
+            if created > cutoff {
+                continue;
+            }
+            match self.destroy_env(env_id).await {
+                Ok(()) => destroyed.push(env_id),
+                Err(e) => {
+                    tracing::warn!(
+                        env_id = %env_id,
+                        error = %e,
+                        "failed to destroy an abandoned environment; the next sweep retries it"
+                    );
+                }
             }
         }
         Ok(destroyed)
@@ -1489,6 +1558,13 @@ fn created_of(summary: &ContainerSummary) -> Option<i64> {
         .get(isolation::LABEL_CREATED)?
         .parse()
         .ok()
+}
+
+/// Whether an engine removal error just says the resource is already gone
+/// — a concurrent destroy won the race, which is not a failure.
+fn vanished(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("not found") || message.contains("no such ")
 }
 
 /// Builds one environment summary from its containers (at least one).
@@ -1962,6 +2038,19 @@ mod tests {
         assert_eq!(config.interval, Some(1_500_000_000));
         assert_eq!(config.retries, Some(10));
         assert_eq!(config.start_period, Some(2_000_000_000));
+    }
+
+    #[test]
+    fn vanished_recognizes_only_already_gone_errors() {
+        assert!(vanished(
+            "Error response from daemon: No such container: abc"
+        ));
+        assert!(vanished("Error response from daemon: No such volume: data"));
+        assert!(vanished("network aioverload-net-abc not found"));
+        assert!(!vanished(
+            "Error response from daemon: volume is in use - [abc]"
+        ));
+        assert!(!vanished("permission denied"));
     }
 
     #[test]
