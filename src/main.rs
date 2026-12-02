@@ -188,12 +188,14 @@ async fn run(args: Args) -> SharedResult<()> {
             aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
             idem_store.clone(),
             orchestrator.clone(),
+            aioverload_sandbox::commands::ReplyPublisher::new(bus.clone(), guard::SERVICE),
             guard::SERVICE,
         ));
         let handler = Arc::new(aioverload_sandbox::commands::CommandHandler::new(
             idem_store.clone(),
             orchestrator.clone(),
             events.clone(),
+            aioverload_sandbox::commands::ReplyPublisher::new(bus.clone(), guard::SERVICE),
         ));
         // async-first (ADR-0013): the daemon serves the durable WorkQueue
         // face; the core request-reply face exists for deployments that

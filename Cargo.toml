@@ -10,6 +10,7 @@ description = "Agent sandbox for AiOverload: container environments driven by de
 aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git" }
 aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
 aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
@@ -40,7 +41,6 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
-async-nats = "0.50"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]

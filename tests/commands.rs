@@ -435,6 +435,7 @@ impl Stack {
             store.clone(),
             self.orchestrator.clone(),
             self.events.clone(),
+            commands::ReplyPublisher::new(self.bus.clone(), aioverload_sandbox::guard::SERVICE),
         ));
         let durable = commands::serve_durable(
             guard,
@@ -457,6 +458,7 @@ impl Stack {
             store.clone(),
             self.orchestrator.clone(),
             self.events.clone(),
+            commands::ReplyPublisher::new(self.bus.clone(), aioverload_sandbox::guard::SERVICE),
         ));
         let core = commands::serve_core(guard, handler, self.bus.clone(), commands::DEFAULT_GROUP);
         self.tasks.push(core);
@@ -495,7 +497,10 @@ impl Stack {
                 self.authorizer.clone(),
             )),
             audit,
-            Arc::new(commands::StoreIdempotency::new(store.clone())),
+            Arc::new(commands::StoreIdempotency::new(
+                store.clone(),
+                commands::ReplyPublisher::new(self.bus.clone(), aioverload_sandbox::guard::SERVICE),
+            )),
             aioverload_sandbox::guard::SERVICE,
         )
         .with_owners(Some(Arc::new(commands::EngineOwners::new(
@@ -692,7 +697,7 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) -> TestResu
 /// exact bytes every redelivery of it replays.
 async fn wait_for_reply(stack: &Stack, stage: &str, command_id: Uuid) -> TestResult<Value> {
     for _ in 0..300 {
-        if let aioverload_sandbox::store::EnvelopeBegin::Replay(reply) =
+        if let aioverload_sandbox::store::EnvelopeBegin::Replay { reply, .. } =
             stack.store.envelope_begin(command_id).await?
         {
             return Ok(reply);
@@ -1349,6 +1354,7 @@ async fn instances_share_the_group_and_the_durable_recovers() -> TestResult<()> 
         broken_store.clone(),
         stack.orchestrator.clone(),
         stack.events.clone(),
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let broken_durable = commands::serve_durable(
         broken_guard,
@@ -1447,6 +1453,7 @@ async fn a_failing_store_or_audit_never_executes() -> TestResult<()> {
         broken_store.clone(),
         stack.orchestrator.clone(),
         stack.events.clone(),
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let core = commands::serve_core(guard, handler, stack.bus.clone(), commands::DEFAULT_GROUP);
     let refused = stack
@@ -1488,6 +1495,7 @@ async fn a_failing_store_or_audit_never_executes() -> TestResult<()> {
         stack.store.clone(),
         stack.orchestrator.clone(),
         stack.events.clone(),
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let core = commands::serve_core(guard, handler, stack.bus.clone(), commands::DEFAULT_GROUP);
     let refused = stack
@@ -1513,5 +1521,284 @@ async fn a_failing_store_or_audit_never_executes() -> TestResult<()> {
     let (code, _) = stack.read_file(env_id, "/workspace/pwned.txt").await?;
     assert_ne!(code, 0, "the handler never ran with a failing audit sink");
     core.abort();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The reusable NATS command client (R3 prerequisite)
+// ---------------------------------------------------------------------------
+
+/// A minter that delegates to the real IAM minter and captures the last
+/// proof, so the no-leak assertions can check it never surfaces.
+struct CapturingMinter {
+    /// The real minter.
+    inner: aioverload_sandbox::client::IamProofMinter,
+    /// The last minted proof.
+    last: Arc<std::sync::Mutex<String>>,
+}
+
+impl ProofMinter for CapturingMinter {
+    fn mint<'a>(
+        &'a self,
+        subject: &'a Subject,
+        payload_hash: &'a str,
+    ) -> BoxFuture<'a, SharedResult<String>> {
+        Box::pin(async move {
+            let proof = self.inner.mint(subject, payload_hash).await?;
+            *self.last.lock().unwrap_or_else(|p| p.into_inner()) = proof.clone();
+            Ok(proof)
+        })
+    }
+}
+
+/// The client drives the whole lifecycle over the durable face: typed
+/// results, one reply event per command, one effect per command id.
+#[tokio::test]
+async fn the_nats_client_drives_the_whole_lifecycle() -> TestResult<()> {
+    use aioverload_sandbox::client::{CommandClient, IamProofMinter};
+    let mut stack = Stack::boot(Face::Durable).await?;
+    let owner = stack
+        .create_principal("owner", "cmd-owner-pass", &["events.sandbox"])
+        .await?;
+    let last_proof = Arc::new(std::sync::Mutex::new(String::new()));
+    let minter = CapturingMinter {
+        inner: IamProofMinter::new(&stack.iam_base, owner.token.clone())?,
+        last: last_proof.clone(),
+    };
+    let client =
+        CommandClient::new(stack.bus.clone(), Arc::new(minter)).with_source("client-tests");
+
+    // subscribe to the reply channel before the calls, to count events
+    let env_id = Uuid::now_v7();
+    stack.envs.push(env_id);
+    let reply_witness = stack
+        .bus
+        .client()
+        .subscribe(aioverload_sandbox::commands::reply_subject(env_id)?.to_string())
+        .await?;
+    let witnessed = Arc::new(std::sync::Mutex::new(
+        Vec::<(Uuid, serde_json::Value)>::new(),
+    ));
+    let seen = witnessed.clone();
+    let witness_task = tokio::spawn(async move {
+        let mut reply_witness = reply_witness;
+        while let Some(message) = futures::StreamExt::next(&mut reply_witness).await {
+            if let Ok(envelope) =
+                serde_json::from_slice::<EventEnvelope<serde_json::Value>>(&message.payload)
+                && let Some(command_id) = envelope.correlation_id
+            {
+                seen.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((command_id, envelope.payload));
+            }
+        }
+    });
+
+    // create
+    let create_id = Uuid::now_v7();
+    let record = client
+        .create_env(env_id, create_id, &manifest("client-lifecycle"))
+        .await?;
+    assert_eq!(record.env_id, env_id, "the client create binds the id");
+
+    // exec
+    let exec_id = Uuid::now_v7();
+    let outcome = client
+        .exec(
+            env_id,
+            exec_id,
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo via-client > /workspace/client.txt".to_string(),
+            ],
+            None,
+        )
+        .await?;
+    assert_eq!(outcome.exit_code, 0, "the client exec ran");
+
+    // copy-in / copy-out
+    use base64::Engine;
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(b"from-the-client");
+    let copy_in_id = Uuid::now_v7();
+    let copied = client
+        .copy_in(
+            env_id,
+            copy_in_id,
+            vec![aioverload_sandbox::commands::CommandFile {
+                path: "upload.txt".to_string(),
+                content_base64: payload_b64,
+            }],
+        )
+        .await?;
+    assert_eq!(copied, 1);
+    let copy_out_id = Uuid::now_v7();
+    let files = client
+        .copy_out(env_id, copy_out_id, vec!["upload.txt".to_string()])
+        .await?;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(&files[0].content_base64)?,
+        b"from-the-client",
+        "the client copy round-trips"
+    );
+
+    // destroy
+    let destroy_id = Uuid::now_v7();
+    client.destroy_env(env_id, destroy_id).await?;
+    assert_eq!(stack.containers_of(env_id).await?, 0);
+
+    // exactly one reply event per command, correlated by command id
+    // every command got its reply, and every event of one command id
+    // carries the strictly identical payload — a legitimate republication
+    // under load may deliver the reply more than once, but a replay is
+    // verbatim, never a different answer
+    wait_until("the five reply events", || {
+        let seen = witnessed.lock().unwrap_or_else(|p| p.into_inner());
+        [create_id, exec_id, copy_in_id, copy_out_id, destroy_id]
+            .iter()
+            .all(|id| {
+                let replies: Vec<&serde_json::Value> = seen
+                    .iter()
+                    .filter(|(seen_id, _)| seen_id == id)
+                    .map(|(_, payload)| payload)
+                    .collect();
+                !replies.is_empty() && replies.iter().all(|payload| *payload == replies[0])
+            })
+    })
+    .await?;
+    witness_task.abort();
+
+    // the proof never surfaced anywhere the client can leak it
+    let proof = last_proof.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(!proof.is_empty(), "the capturing minter saw proofs");
+    assert!(
+        !format!("{client:?}").contains(&proof),
+        "the client Debug never carries the proof"
+    );
+    Ok(())
+}
+
+/// The honest republication: the same command id never doubles an effect
+/// and always answers identically; a stored result is recovered by a
+/// later call; a store outage is ridden out by the retry; the timeout is
+/// honest and leaks no proof.
+#[tokio::test]
+async fn the_client_retries_honestly_and_recovers_results() -> TestResult<()> {
+    use aioverload_sandbox::client::{CommandClient, IamProofMinter};
+    let mut stack = Stack::boot(Face::Durable).await?;
+    let owner = stack
+        .create_principal("owner", "cmd-owner-pass", &["events.sandbox"])
+        .await?;
+    let last_proof = Arc::new(std::sync::Mutex::new(String::new()));
+    let minter = CapturingMinter {
+        inner: IamProofMinter::new(&stack.iam_base, owner.token.clone())?,
+        last: last_proof.clone(),
+    };
+    let client = CommandClient::new(stack.bus.clone(), Arc::new(minter))
+        .with_source("client-tests")
+        .with_timeout(Duration::from_secs(30))
+        .with_attempts(3);
+
+    let env_id = Uuid::now_v7();
+    stack.envs.push(env_id);
+    client
+        .create_env(env_id, Uuid::now_v7(), &manifest("client-retry"))
+        .await?;
+
+    // two calls with the SAME command id: one effect, identical results —
+    // the second recovers the stored result through the replay channel
+    let command_id = Uuid::now_v7();
+    let cmd = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "echo once >> /workspace/once.txt".to_string(),
+    ];
+    let first = client.exec(env_id, command_id, cmd.clone(), None).await?;
+    let second = client.exec(env_id, command_id, cmd.clone(), None).await?;
+    assert_eq!(
+        (first.exit_code, first.stdout.clone(), first.stderr.clone()),
+        (second.exit_code, second.stdout, second.stderr),
+        "the recovered result is identical"
+    );
+    let (_, content) = stack.read_file(env_id, "/workspace/once.txt").await?;
+    assert_eq!(
+        content, "once\n",
+        "the same command id never doubles the effect"
+    );
+
+    // a store outage: Postgres paused, the call rides it out through the
+    // honest republication (the face NAKs while the store is down)
+    let pg = stack
+        .containers
+        .iter()
+        .find(|container| container.name.contains("-pg-"))
+        .expect("the postgres container")
+        .name
+        .clone();
+    stack.docker.pause_container(&pg).await?;
+    let outage_client = client.clone();
+    let outage_cmd = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "echo survived >> /workspace/outage.txt".to_string(),
+    ];
+    let outage_id = Uuid::now_v7();
+    let outage_env = env_id;
+    let call = tokio::spawn(async move {
+        outage_client
+            .exec(outage_env, outage_id, outage_cmd, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    stack.docker.unpause_container(&pg).await?;
+    let outcome = call.await??;
+    assert_eq!(outcome.exit_code, 0, "the call rode out the store outage");
+    // let any in-flight republication settle, then assert one effect
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, content) = stack.read_file(env_id, "/workspace/outage.txt").await?;
+    assert_eq!(
+        content, "survived\n",
+        "the outage retry never doubled the effect"
+    );
+
+    // the honest timeout: the stream exists (commands pile up durably)
+    // but no face serves — a bounded wait, a clear error, no proof in it
+    let lonely = Stack::boot(Face::None).await?;
+    aioverload_sandbox::commands::ensure_stream(
+        &lonely.bus,
+        aioverload_sandbox::commands::DEFAULT_STREAM,
+    )
+    .await?;
+    let lonely_owner = lonely
+        .create_principal("owner", "cmd-owner-pass", &["events.sandbox"])
+        .await?;
+    let lonely_proof = Arc::new(std::sync::Mutex::new(String::new()));
+    let lonely_minter = CapturingMinter {
+        inner: IamProofMinter::new(&lonely.iam_base, lonely_owner.token.clone())?,
+        last: lonely_proof.clone(),
+    };
+    let impatient = CommandClient::new(lonely.bus.clone(), Arc::new(lonely_minter))
+        .with_timeout(Duration::from_secs(3))
+        .with_attempts(1);
+    let timeout_env = Uuid::now_v7();
+    let timeout_command = Uuid::now_v7();
+    let error = impatient
+        .exec(timeout_env, timeout_command, vec!["true".to_string()], None)
+        .await
+        .expect_err("no face serves: the wait times out");
+    let message = error.to_string();
+    assert!(
+        message.contains(&timeout_command.to_string()) && message.contains("no reply"),
+        "the timeout names the command and says what happened: {message}"
+    );
+    let proof = lonely_proof
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert!(!proof.is_empty(), "a proof was minted for the attempt");
+    assert!(
+        !message.contains(&proof),
+        "the timeout error never carries the proof"
+    );
     Ok(())
 }

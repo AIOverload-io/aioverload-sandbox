@@ -110,11 +110,17 @@ pub enum EnvelopeBegin {
     /// No completed outcome stands: the handler runs (its operation layer
     /// performs the atomic reservation and execution).
     Fresh,
-    /// A reply stands for this envelope: the recorded command reply, or a
+    /// A reply stands for this envelope: the recorded command reply (or a
     /// semantically equal reconstruction from the stored result when the
-    /// reply itself was never recorded (the crash window, or a command the
-    /// HTTP face executed).
-    Replay(serde_json::Value),
+    /// reply itself was never recorded), with the environment the command
+    /// targeted — the messaging face republishes it as the correlated
+    /// reply event.
+    Replay {
+        /// The environment the command targeted.
+        env_id: Uuid,
+        /// The command reply, as the face answered it.
+        reply: serde_json::Value,
+    },
     /// A live execution holds the envelope: redeliver later.
     InProgress,
 }
@@ -318,15 +324,21 @@ impl Store {
                         "Ok": row.result.unwrap_or(serde_json::Value::Null),
                     })),
                 };
-                Ok(EnvelopeBegin::Replay(reply))
+                Ok(EnvelopeBegin::Replay {
+                    env_id: row.env_id,
+                    reply,
+                })
             }
             "failed_terminal" => {
                 let reason = row
                     .error
                     .unwrap_or_else(|| "the command failed terminally".to_string());
-                Ok(EnvelopeBegin::Replay(reply_of(serde_json::json!({
-                    "Err": reason,
-                }))))
+                Ok(EnvelopeBegin::Replay {
+                    env_id: row.env_id,
+                    reply: reply_of(serde_json::json!({
+                        "Err": reason,
+                    })),
+                })
             }
             "failed_transient" => Ok(EnvelopeBegin::Fresh),
             _ => {

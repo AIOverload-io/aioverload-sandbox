@@ -11,6 +11,10 @@
     ],
     "duplicate_window_seconds": 900
   },
+  "reply_channel": {
+    "subject_pattern": "sandbox.v0.env.<env_id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a lifecycle subject (those carry effects, Executed only): a client subscribes here before publishing and matches its own command id. Best-effort: the store stays the authority, and redelivering the same envelope republishes the recorded reply."
+  },
   "commands": [
     {
       "subject_filter": "sandbox.v0.env.*.cmd.create",

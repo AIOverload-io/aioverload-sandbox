@@ -85,8 +85,8 @@ use aioverload_events::command::{
     ProofVerifier, PublisherClaims, PublisherKind,
 };
 use aioverload_events::command_guard::{CommandGuard, CommandRequest};
-use aioverload_events::subject::Version;
-use aioverload_events::{EventBus, SharedResult};
+use aioverload_events::subject::{Subject, Version};
+use aioverload_events::{EventBus, EventEnvelope, SharedResult};
 use aioverload_iam::audit::{AuditEvent, AuditKind, AuditPublisher};
 use aioverload_iam::authorizer::{AuthContext, Authorizer, Resource};
 use aioverload_iam::principal::{Principal, PrincipalKind};
@@ -103,6 +103,8 @@ use crate::store::{EnvelopeBegin, Store};
 pub const DOMAIN: &str = "sandbox";
 /// The subject kind of the sandbox command face.
 pub const KIND: &str = "env";
+/// The subject version of the sandbox command face.
+pub const VERSION: Version = Version::V0;
 /// The umbrella filter every sandbox command arrives on.
 pub const COMMAND_FILTER: &str = "sandbox.v0.env.*.cmd.>";
 /// The default JetStream stream carrying the durable commands
@@ -287,6 +289,10 @@ pub fn contract_document() -> serde_json::Value {
             "subjects": [COMMAND_FILTER],
             "duplicate_window_seconds": DUPLICATE_WINDOW.as_secs(),
         },
+        "reply_channel": {
+            "subject_pattern": "sandbox.v0.env.<env_id>.evt.reply",
+            "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a lifecycle subject (those carry effects, Executed only): a client subscribes here before publishing and matches its own command id. Best-effort: the store stays the authority, and redelivering the same envelope republishes the recorded reply.",
+        },
         "commands": commands,
     })
 }
@@ -294,6 +300,73 @@ pub fn contract_document() -> serde_json::Value {
 /// Where the committed contract document lives, relative to the workspace
 /// root.
 pub const CONTRACTS_PATH: &str = "contracts/commands.json";
+
+/// The correlated reply subject of one environment's commands:
+/// `sandbox.v0.env.<env_id>.evt.reply`.
+///
+/// Why a dedicated subject: the `_INBOX` reply path is unusable on
+/// stream-captured subjects (the JetStream publish acknowledgement races
+/// the answer — proven in the R2B round), and the lifecycle subjects carry
+/// *effects* (Executed only, by contract). The reply channel is neither: it
+/// carries the recorded reply of every processed command — ok, replayed or
+/// honestly failed — correlated by the envelope's `correlation_id` (the
+/// command id), so a client subscribes once per environment and matches
+/// its own commands. Being under the deployment's subtree, the sidecar
+/// ACL shape (`sandbox.v0.env.<id>.>`) covers it without a new grant.
+///
+/// # Errors
+///
+/// Returns an error when the env id does not form a valid subject segment.
+pub fn reply_subject(env_id: Uuid) -> SharedResult<Subject> {
+    Subject::new(DOMAIN, Version::V0, format!("env.{env_id}.evt.reply"))
+}
+
+/// The publisher of the correlated reply channel. Best-effort by design:
+/// the store stays the authority — a lost reply event is recovered by
+/// redelivering the same envelope (the replay republishes it). The proof
+/// is never part of a reply event.
+#[derive(Clone)]
+pub struct ReplyPublisher {
+    /// The bus the replies ride.
+    bus: EventBus,
+    /// The emitting service, as the envelope source.
+    source: String,
+}
+
+impl ReplyPublisher {
+    /// Wraps the bus.
+    #[must_use]
+    pub fn new(bus: EventBus, source: impl Into<String>) -> Self {
+        ReplyPublisher {
+            bus,
+            source: source.into(),
+        }
+    }
+
+    /// Publishes one recorded reply on its environment's reply subject,
+    /// correlated by the reply's command id. Failures are logged and
+    /// dropped — a redelivery of the envelope replays the reply.
+    pub async fn publish(&self, env_id: Uuid, reply: &serde_json::Value) {
+        let Ok(subject) = reply_subject(env_id) else {
+            return;
+        };
+        let mut envelope = EventEnvelope::new(self.source.clone(), reply.clone());
+        if let Some(command_id) = reply
+            .get("command_id")
+            .and_then(|id| id.as_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            envelope = envelope.with_correlation_id(command_id);
+        }
+        if let Err(error) = self.bus.publish(&subject, &envelope).await {
+            tracing::warn!(
+                error = %error,
+                %subject,
+                "a command reply event could not be published; a redelivery of the envelope replays it"
+            );
+        }
+    }
+}
 
 /// The production proof verifier: iam's public-key PASETO verifier, its
 /// claims mapped onto the guard's. Signature and expiry failures are the
@@ -503,17 +576,22 @@ impl CommandAuditSink for CommandAuditBridge {
 /// reservation stays in `ops`, so there is exactly one executor);
 /// `complete` records the exact reply for verbatim replay — bookkeeping on
 /// the row `ops` already completed, or a no-op for creates (whose
-/// idempotence lives in the environments table).
+/// idempotence lives in the environments table). A guard-level replay
+/// republishes the recorded reply on the correlated reply channel — the
+/// handler does not run on this path, and a client waiting on the channel
+/// must still get its answer.
 pub struct StoreIdempotency {
     /// The R2 store.
     store: Store,
+    /// The correlated reply channel.
+    replies: ReplyPublisher,
 }
 
 impl StoreIdempotency {
-    /// Wraps the store.
+    /// Wraps the store and the reply channel.
     #[must_use]
-    pub fn new(store: Store) -> Self {
-        StoreIdempotency { store }
+    pub fn new(store: Store, replies: ReplyPublisher) -> Self {
+        StoreIdempotency { store, replies }
     }
 }
 
@@ -522,7 +600,8 @@ impl IdempotencyStore for StoreIdempotency {
         Box::pin(async move {
             match self.store.envelope_begin(command_id).await? {
                 EnvelopeBegin::Fresh => Ok(CommandBegin::Fresh),
-                EnvelopeBegin::Replay(reply) => {
+                EnvelopeBegin::Replay { env_id, reply } => {
+                    self.replies.publish(env_id, &reply).await;
                     Ok(CommandBegin::Replay(serde_json::to_vec(&reply).map_err(
                         |e| format!("the recorded reply of {command_id} does not serialize: {e}"),
                     )?))
@@ -588,28 +667,37 @@ pub struct CommandHandler {
     orchestrator: Orchestrator,
     /// The lifecycle publisher.
     events: EnvEvents,
+    /// The correlated reply channel.
+    replies: ReplyPublisher,
 }
 
 impl CommandHandler {
     /// Assembles the handler.
     #[must_use]
-    pub fn new(store: Store, orchestrator: Orchestrator, events: EnvEvents) -> Self {
+    pub fn new(
+        store: Store,
+        orchestrator: Orchestrator,
+        events: EnvEvents,
+        replies: ReplyPublisher,
+    ) -> Self {
         CommandHandler {
             store,
             orchestrator,
             events,
+            replies,
         }
     }
 
-    /// Handles one verified command. The reply value mirrors the stored
-    /// operation result field for field, so the store's reconstruction
-    /// fallback (the crash window) answers exactly what a fresh execution
-    /// answered.
+    /// Handles one verified command: dispatches it, then publishes the
+    /// reply — ok and honest error alike — on the correlated channel, so
+    /// a client waiting on `sandbox.v0.env.<id>.evt.reply` always gets
+    /// its answer. (Guard-level denials never reach the handler: they are
+    /// audited, and the client's bounded wait times out honestly.)
     ///
     /// # Errors
     ///
     /// Returns an error when the payload does not match the verb's
-    /// contract or the operation fails; the guard turns it into the
+    /// contract or the operation fails; the guard records it as the
     /// command's error reply.
     pub async fn handle(
         &self,
@@ -623,11 +711,46 @@ impl CommandHandler {
                 request.resource_id
             )
         })?;
-        let payload = request.envelope.payload;
+        let command_id = request.command_id;
+        let outcome = self
+            .dispatch(
+                &parts.verb,
+                env_id,
+                command_id,
+                request.envelope.payload,
+                request.principal.id,
+            )
+            .await;
+        let reply = match &outcome {
+            Ok(value) => serde_json::json!({
+                "command_id": command_id,
+                "outcome": { "Ok": value },
+            }),
+            Err(error) => serde_json::json!({
+                "command_id": command_id,
+                "outcome": { "Err": error },
+            }),
+        };
+        self.replies.publish(env_id, &reply).await;
+        outcome.map_err(Into::into)
+    }
+
+    /// The per-verb dispatch onto [`ops`]. The reply value mirrors the
+    /// stored operation result field for field, so the store's
+    /// reconstruction fallback (the crash window) answers exactly what a
+    /// fresh execution answered.
+    async fn dispatch(
+        &self,
+        verb: &str,
+        env_id: Uuid,
+        command_id: Uuid,
+        payload: serde_json::Value,
+        principal: Uuid,
+    ) -> Result<serde_json::Value, String> {
         let malformed = |verb: &str, e: serde_json::Error| {
             format!("the `{verb}` command payload does not match its contract: {e}")
         };
-        match parts.verb.as_str() {
+        match verb {
             "create" => {
                 let command: CreateEnvCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("create", e))?;
@@ -635,7 +758,7 @@ impl CommandHandler {
                     &self.store,
                     &self.orchestrator,
                     &command.manifest,
-                    request.principal.id,
+                    principal,
                     Some(env_id),
                 )
                 .await
@@ -644,9 +767,11 @@ impl CommandHandler {
                     let record = outcome.into_inner();
                     self.events.created(&record).await;
                     self.events.ready(&record).await;
-                    return Ok(serde_json::to_value(record)?);
+                    return serde_json::to_value(record)
+                        .map_err(|e| format!("the create record does not serialize: {e}"));
                 }
-                Ok(serde_json::to_value(outcome.into_inner())?)
+                serde_json::to_value(outcome.into_inner())
+                    .map_err(|e| format!("the create record does not serialize: {e}"))
             }
             "exec" => {
                 let command: ExecCommand =
@@ -655,7 +780,7 @@ impl CommandHandler {
                     &self.store,
                     &self.orchestrator,
                     env_id,
-                    request.command_id,
+                    command_id,
                     command.cmd,
                     command.working_dir,
                     None,
@@ -686,15 +811,10 @@ impl CommandHandler {
                         contents,
                     });
                 }
-                let outcome = ops::copy_in(
-                    &self.store,
-                    &self.orchestrator,
-                    env_id,
-                    request.command_id,
-                    files,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let outcome =
+                    ops::copy_in(&self.store, &self.orchestrator, env_id, command_id, files)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 Ok(serde_json::json!({ "copied": outcome.into_inner() }))
             }
             "copy-out" => {
@@ -704,7 +824,7 @@ impl CommandHandler {
                     &self.store,
                     &self.orchestrator,
                     env_id,
-                    request.command_id,
+                    command_id,
                     command.paths,
                 )
                 .await
@@ -725,14 +845,10 @@ impl CommandHandler {
             "destroy" => {
                 let _command: DestroyCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("destroy", e))?;
-                let outcome = ops::destroy(
-                    &self.store,
-                    &self.orchestrator,
-                    env_id,
-                    Some(request.command_id),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let outcome =
+                    ops::destroy(&self.store, &self.orchestrator, env_id, Some(command_id))
+                        .await
+                        .map_err(|e| e.to_string())?;
                 if outcome.was_executed() {
                     self.events
                         .destroyed(env_id, "destroyed by the command face")
@@ -740,7 +856,7 @@ impl CommandHandler {
                 }
                 Ok(serde_json::json!({ "destroyed": true }))
             }
-            other => Err(format!("no handler for the `{other}` command").into()),
+            other => Err(format!("no handler for the `{other}` command")),
         }
     }
 }
@@ -784,6 +900,7 @@ pub async fn durable_consumer(
 /// Assembles the production guard over the real iam ports and the R2
 /// store — the one composition both the daemon and the tests use.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_guard(
     verifier: TokenVerifier,
     delegations: IamDelegationSource,
@@ -791,6 +908,7 @@ pub fn assemble_guard(
     audit: AuditPublisher,
     store: Store,
     orchestrator: Orchestrator,
+    replies: ReplyPublisher,
     service: &str,
 ) -> CommandGuard {
     CommandGuard::new(
@@ -801,7 +919,7 @@ pub fn assemble_guard(
         Arc::new(IamCommandDelegations::new(delegations)),
         Arc::new(CedarCommandAuthorizer::new(authorizer)),
         Arc::new(CommandAuditBridge::new(audit, service)),
-        Arc::new(StoreIdempotency::new(store)),
+        Arc::new(StoreIdempotency::new(store, replies)),
         service,
     )
     .with_owners(Some(Arc::new(EngineOwners::new(orchestrator))))

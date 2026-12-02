@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- The envelope-level view of a command, for the messaging face: the status,\n-- the stored result and error, the recorded reply, and lease freshness by\n-- the database clock.\nSELECT\n    status,\n    result,\n    error,\n    reply,\n    (lease_until > now()) AS lease_fresh\nFROM commands\nWHERE command_id = $1\n",
+  "query": "-- The envelope-level view of a command, for the messaging face: the\n-- targeted environment, the status, the stored result and error, the\n-- recorded reply, and lease freshness by the database clock.\nSELECT\n    env_id,\n    status,\n    result,\n    error,\n    reply,\n    (lease_until > now()) AS lease_fresh\nFROM commands\nWHERE command_id = $1\n",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "commands",
+            "name": "env_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "result",
         "type_info": "Jsonb",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "error",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "reply",
         "type_info": "Jsonb",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "lease_fresh",
         "type_info": "Bool",
         "origin": "Expression"
@@ -61,11 +72,12 @@
     },
     "nullable": [
       false,
+      false,
       true,
       true,
       true,
       null
     ]
   },
-  "hash": "4dc3c4951d423bc68633ea780820c47247b5838bc24127dc2713274a60db6495"
+  "hash": "bfc30dfdb19f0ff6e45f9e4d7fccf3abdea5983454cb4d97a3ec4b3470154252"
 }

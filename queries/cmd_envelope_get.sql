@@ -1,7 +1,8 @@
--- The envelope-level view of a command, for the messaging face: the status,
--- the stored result and error, the recorded reply, and lease freshness by
--- the database clock.
+-- The envelope-level view of a command, for the messaging face: the
+-- targeted environment, the status, the stored result and error, the
+-- recorded reply, and lease freshness by the database clock.
 SELECT
+    env_id,
     status,
     result,
     error,
