@@ -548,6 +548,37 @@
   },
   "components": {
     "schemas": {
+      "BridgeSpec": {
+        "type": "object",
+        "description": "The bridge sidecar of an agent deployment (ADR-0019): image, command and\nthe bridge-only environment.\n\nThe `env` is **secret-bearing** — it carries the deployment's credentials\n(the agent principal's API key, the NATS credential). Three rules follow,\nand the codebase enforces each one:\n\n- its [`Debug`] impl prints the variable names with every value redacted;\n- a manifest carrying one never rides the NATS command face: the client\n  refuses it before serialization and the handler rejects it defensively,\n  so no secret ever enters JetStream (ADR-0019 decision 4);\n- the HTTP face — the documented ADR-0013 synchronous exception — accepts\n  it, and the get-or-create row persists only the redacted form\n  ([`BridgeSpec::redacted`]).",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The bridge command and its arguments; empty runs the image's default\ncommand."
+          },
+          "env": {
+            "type": "object",
+            "description": "The bridge-only environment, `KEY=VALUE` — the deployment's\ncredentials live here and nowhere else in the deployment group.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "image": {
+            "type": "string",
+            "description": "The bridge container image, with a pinned tag (never `latest`)."
+          }
+        },
+        "additionalProperties": false
+      },
       "ConnectionInfo": {
         "type": "object",
         "description": "How one service is reached, inside its environment network.\n\nThis is the structure injected into the workspace\n(`.aioverload/services.json`) and returned by the environment API.",
@@ -1030,13 +1061,24 @@
       },
       "Manifest": {
         "type": "object",
-        "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n};\nmanifest.validate().unwrap();\n```",
+        "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n    bridge: None,\n};\nmanifest.validate().unwrap();\n```",
         "required": [
           "name",
           "owner",
           "toolsets"
         ],
         "properties": {
+          "bridge": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BridgeSpec",
+                "description": "The optional bridge sidecar of an agent deployment (ADR-0019): one\ncontainer realized next to the environment, the only one attached to\nboth the environment network and the internal bus network. Absent,\nthe environment is exactly what it always was."
+              }
+            ]
+          },
           "limits": {
             "$ref": "#/components/schemas/ResourceLimits",
             "description": "CPU, memory and process limits applied to every container of the\nenvironment."

@@ -58,6 +58,10 @@ pub const LABEL_ORDER: &str = "io.aioverload.order";
 pub const ROLE_TOOLSET: &str = "toolset";
 /// Role label value for attached-service containers.
 pub const ROLE_SERVICE: &str = "service";
+/// Role label value for the bridge sidecar container of a deployment group
+/// (ADR-0019) — and for its bus network, the second internal network only
+/// the bridge joins.
+pub const ROLE_BRIDGE: &str = "bridge";
 
 /// Default tmpfs size for `/tmp`, in bytes (64 MiB).
 pub const TMPFS_SIZE: u64 = 64 * 1024 * 1024;

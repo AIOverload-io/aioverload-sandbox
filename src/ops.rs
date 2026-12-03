@@ -238,8 +238,22 @@ pub async fn create_env(
     env_id: Option<Uuid>,
 ) -> Result<OpOutcome<EnvRecord>, OpsError> {
     let env_id = env_id.unwrap_or_else(Uuid::now_v7);
-    let manifest_json =
-        serde_json::to_value(manifest).map_err(|e| internal(format_args!("manifest: {e}")))?;
+    // the get-or-create row never persists a secret: a bridge spec's env
+    // carries the deployment's credentials, so the stored manifest is the
+    // redacted copy (ADR-0019 — the API key plaintext is never persisted
+    // anywhere). The conflict hash stays over the full manifest, so
+    // get-or-create identity is unaffected; nothing ever reads the stored
+    // manifest back (replays answer the stored record, reconciliations
+    // re-plan from the caller's manifest).
+    let stored_manifest = match &manifest.bridge {
+        Some(bridge) => Manifest {
+            bridge: Some(bridge.redacted()),
+            ..manifest.clone()
+        },
+        None => manifest.clone(),
+    };
+    let manifest_json = serde_json::to_value(&stored_manifest)
+        .map_err(|e| internal(format_args!("manifest: {e}")))?;
     let manifest_hash = manifest_hash(manifest);
     // the loop runs at most twice: a replay whose environment vanished from
     // the engine frees the id and the begin runs once more, fresh

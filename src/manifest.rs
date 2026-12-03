@@ -53,6 +53,7 @@ const MAX_NAME_LEN: usize = 48;
 ///     services: vec![],
 ///     limits: ResourceLimits::default(),
 ///     network: NetworkPolicy::default(),
+///     bridge: None,
 /// };
 /// manifest.validate().unwrap();
 /// ```
@@ -78,6 +79,120 @@ pub struct Manifest {
     /// allowed.
     #[serde(default)]
     pub network: NetworkPolicy,
+    /// The optional bridge sidecar of an agent deployment (ADR-0019): one
+    /// container realized next to the environment, the only one attached to
+    /// both the environment network and the internal bus network. Absent,
+    /// the environment is exactly what it always was.
+    #[serde(default)]
+    pub bridge: Option<BridgeSpec>,
+}
+
+/// The redaction marker standing in for secret values wherever a
+/// [`BridgeSpec`] is printed or persisted: Debug output, the get-or-create
+/// row. The value never leaves the process that received it.
+pub const REDACTED: &str = "<redacted>";
+
+/// The bridge sidecar of an agent deployment (ADR-0019): image, command and
+/// the bridge-only environment.
+///
+/// The `env` is **secret-bearing** — it carries the deployment's credentials
+/// (the agent principal's API key, the NATS credential). Three rules follow,
+/// and the codebase enforces each one:
+///
+/// - its [`Debug`] impl prints the variable names with every value redacted;
+/// - a manifest carrying one never rides the NATS command face: the client
+///   refuses it before serialization and the handler rejects it defensively,
+///   so no secret ever enters JetStream (ADR-0019 decision 4);
+/// - the HTTP face — the documented ADR-0013 synchronous exception — accepts
+///   it, and the get-or-create row persists only the redacted form
+///   ([`BridgeSpec::redacted`]).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSpec {
+    /// The bridge container image, with a pinned tag (never `latest`).
+    pub image: String,
+    /// The bridge command and its arguments; empty runs the image's default
+    /// command.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// The bridge-only environment, `KEY=VALUE` — the deployment's
+    /// credentials live here and nowhere else in the deployment group.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BridgeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // the env values are the deployment's secrets: names print, values
+        // never do
+        let redacted: BTreeMap<&String, &str> =
+            self.env.keys().map(|key| (key, REDACTED)).collect();
+        f.debug_struct("BridgeSpec")
+            .field("image", &self.image)
+            .field("command", &self.command)
+            .field("env", &redacted)
+            .finish()
+    }
+}
+
+impl BridgeSpec {
+    /// A copy with every env value replaced by [`REDACTED`] — the only form
+    /// that may be persisted (the get-or-create row). The structure (image,
+    /// command, variable names) stays readable for operators.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        BridgeSpec {
+            image: self.image.clone(),
+            command: self.command.clone(),
+            env: self
+                .env
+                .keys()
+                .map(|key| (key.clone(), REDACTED.to_string()))
+                .collect(),
+        }
+    }
+
+    /// Validates the spec so a bad one never reaches the container engine:
+    /// a non-empty image reference without whitespace, environment variable
+    /// names in `[A-Za-z_][A-Za-z0-9_]*`, and values that survive the
+    /// engine's `KEY=VALUE` line format (no NUL, no line breaks).
+    ///
+    /// # Errors
+    ///
+    /// Returns one clear error naming the offending field.
+    pub fn validate(&self) -> SharedResult<()> {
+        if self.image.trim().is_empty() {
+            return Err("the manifest bridge.image must not be empty".into());
+        }
+        if self.image.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "the manifest bridge.image `{}` must not contain whitespace",
+                self.image
+            )
+            .into());
+        }
+        for (key, value) in &self.env {
+            let valid_key = !key.is_empty()
+                && key
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid_key {
+                return Err(format!(
+                    "the manifest bridge.env name `{key}` is invalid: expected [A-Za-z_][A-Za-z0-9_]*"
+                )
+                .into());
+            }
+            if value.contains(['\0', '\n', '\r']) {
+                return Err(format!(
+                    "the manifest bridge.env value of `{key}` contains a NUL or a line break, which the engine's KEY=VALUE format cannot carry"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One attached service: the catalog id plus per-environment options.
@@ -201,7 +316,18 @@ impl Manifest {
         }
         self.limits.validate()?;
         self.network.validate()?;
+        if let Some(bridge) = &self.bridge {
+            bridge.validate()?;
+        }
         Ok(())
+    }
+
+    /// Whether the manifest carries a bridge spec — and is therefore
+    /// secret-bearing (ADR-0019): such a manifest is composed through the
+    /// HTTP face only, never published on the NATS command face.
+    #[must_use]
+    pub fn carries_secrets(&self) -> bool {
+        self.bridge.is_some()
     }
 }
 
@@ -342,6 +468,7 @@ mod tests {
             services: vec![],
             limits: ResourceLimits::default(),
             network: NetworkPolicy::default(),
+            bridge: None,
         }
     }
 
@@ -454,5 +581,117 @@ mod tests {
                 "error names the host: {err}"
             );
         }
+    }
+
+    /// A bridge spec with an obviously fake, test-only credential — never a
+    /// real secret, in fixtures or anywhere else.
+    fn bridge_spec() -> BridgeSpec {
+        BridgeSpec {
+            image: "ghcr.io/astral-sh/uv:0.9.30-python3.13-bookworm-slim".into(),
+            command: vec!["python3".into(), "-m".into(), "http.server".into()],
+            env: BTreeMap::from([
+                (
+                    "NATS_URL".to_string(),
+                    "nats://user:test-only-fake@nats:4222".to_string(),
+                ),
+                ("DEPLOYMENT_ID".to_string(), "dep-test".to_string()),
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_a_bridge_parses_and_carries_no_secret() {
+        let parsed: Manifest =
+            serde_json::from_str(r#"{"name":"demo","owner":"o","toolsets":["python-uv"]}"#)
+                .unwrap();
+        assert_eq!(parsed.bridge, None);
+        assert!(!parsed.carries_secrets());
+    }
+
+    #[test]
+    fn a_bridge_spec_parses_with_defaults_and_validates() {
+        let parsed: Manifest = serde_json::from_str(
+            r#"{"name":"demo","owner":"o","toolsets":["python-uv"],
+                "bridge":{"image":"example/bridge:1.0.0"}}"#,
+        )
+        .unwrap();
+        let bridge = parsed.bridge.as_ref().expect("the bridge parses");
+        assert_eq!(bridge.image, "example/bridge:1.0.0");
+        assert!(
+            bridge.command.is_empty(),
+            "empty command: the image default"
+        );
+        assert!(bridge.env.is_empty());
+        assert!(parsed.carries_secrets());
+        parsed.validate().unwrap();
+
+        bridge_spec().validate().unwrap();
+    }
+
+    #[test]
+    fn bad_bridge_specs_are_rejected_with_clear_errors() {
+        let mut bad = bridge_spec();
+        bad.image = "  ".into();
+        assert!(bad.validate().unwrap_err().to_string().contains("image"));
+        bad.image = "example/ bridge:1".into();
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("whitespace")
+        );
+        bad.image = "example/bridge:1".into();
+        bad.env.insert("1BAD".into(), "x".into());
+        assert!(bad.validate().unwrap_err().to_string().contains("1BAD"));
+        bad.env.remove("1BAD");
+        bad.env.insert("GOOD_KEY".into(), "two\nlines".into());
+        assert!(bad.validate().unwrap_err().to_string().contains("GOOD_KEY"));
+        let mut manifest = manifest("demo");
+        manifest.bridge = Some(bad);
+        assert!(
+            manifest.validate().is_err(),
+            "manifest validation reaches the bridge spec"
+        );
+    }
+
+    #[test]
+    fn the_bridge_debug_never_prints_a_secret_value() {
+        let mut manifest = manifest("demo");
+        manifest.bridge = Some(bridge_spec());
+        let printed = format!("{manifest:?}");
+        assert!(
+            printed.contains("NATS_URL"),
+            "the variable names stay readable: {printed}"
+        );
+        assert!(
+            !printed.contains("test-only-fake"),
+            "no env value ever prints: {printed}"
+        );
+        assert!(printed.contains(REDACTED));
+        let spec_printed = format!("{:?}", manifest.bridge.as_ref().unwrap());
+        assert!(!spec_printed.contains("test-only-fake"));
+    }
+
+    #[test]
+    fn the_redacted_copy_keeps_the_shape_and_drops_the_values() {
+        let spec = bridge_spec();
+        let redacted = spec.redacted();
+        assert_eq!(redacted.image, spec.image);
+        assert_eq!(redacted.command, spec.command);
+        assert_eq!(
+            redacted.env.keys().collect::<Vec<_>>(),
+            spec.env.keys().collect::<Vec<_>>(),
+            "the variable names survive for operators"
+        );
+        assert!(
+            redacted.env.values().all(|value| value == REDACTED),
+            "every value is the marker"
+        );
+        // the original is untouched
+        assert!(
+            spec.env
+                .values()
+                .any(|value| value.contains("test-only-fake"))
+        );
     }
 }

@@ -284,16 +284,32 @@ impl CommandClient {
     /// creates. `command_id` is the caller's idempotence key for this
     /// call.
     ///
+    /// A manifest carrying a bridge spec is **refused before anything is
+    /// serialized or published** (ADR-0019): the spec's env carries the
+    /// deployment's secrets, and a JetStream-carried command would persist
+    /// them in the stream. Secret-bearing environments are composed through
+    /// the sandbox HTTP face — the documented ADR-0013 synchronous
+    /// exception. Non-sensitive manifests keep this face by default.
+    ///
     /// # Errors
     ///
-    /// Returns the service's honest error (conflict, in-progress,
-    /// failure) or an honest timeout.
+    /// Returns the refusal for a secret-bearing manifest, the service's
+    /// honest error (conflict, in-progress, failure) or an honest timeout.
     pub async fn create_env(
         &self,
         env_id: Uuid,
         command_id: Uuid,
         manifest: &Manifest,
     ) -> SharedResult<EnvRecord> {
+        if manifest.carries_secrets() {
+            return Err(
+                "a manifest carrying a bridge spec is secret-bearing: it is never \
+                        published on the NATS command face (JetStream would persist the \
+                        secrets) — compose it through the sandbox HTTP face (ADR-0013's \
+                        documented synchronous exception, ADR-0019)"
+                    .into(),
+            );
+        }
         let payload = serde_json::to_value(CreateEnvCommand {
             manifest: manifest.clone(),
         })

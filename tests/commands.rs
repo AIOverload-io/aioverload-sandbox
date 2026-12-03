@@ -693,6 +693,37 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) -> TestResu
     Err(format!("timed out waiting for {what}").into())
 }
 
+/// Waits, bounded, for the correlated reply of one command on an
+/// already-subscribed reply channel — the deterministic way to know a
+/// create finished: a container listing can be satisfied by the transient
+/// workspace bootstrap, so it is never proof the create completed.
+async fn await_reply(
+    replies: &mut async_nats::Subscriber,
+    command_id: Uuid,
+    stage: &str,
+) -> TestResult<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no reply for the {stage} command {command_id}"
+        );
+        let message = tokio::time::timeout(remaining, replies.next())
+            .await
+            .map_err(|_| format!("timed out waiting for the {stage} reply"))?
+            .ok_or("the reply subscription ended")?;
+        let Ok(envelope) =
+            serde_json::from_slice::<EventEnvelope<serde_json::Value>>(&message.payload)
+        else {
+            continue;
+        };
+        if envelope.correlation_id == Some(command_id) {
+            return Ok(envelope.payload);
+        }
+    }
+}
+
 /// Waits until the store holds the recorded reply of one envelope — the
 /// exact bytes every redelivery of it replays.
 async fn wait_for_reply(stack: &Stack, stage: &str, command_id: Uuid) -> TestResult<Value> {
@@ -741,6 +772,7 @@ fn manifest(name: &str) -> Manifest {
             pids: 128,
         },
         network: NetworkPolicy::default(),
+        bridge: None,
     }
 }
 
@@ -829,24 +861,35 @@ async fn the_command_lifecycle_is_idempotent_over_the_bus() -> TestResult<()> {
     let env_id = Uuid::now_v7();
     let mut manifest = manifest("cmd-lifecycle");
     manifest.owner = owner.principal_id.to_string();
+    // subscribe to the reply channel before publishing: a create is done
+    // when its correlated reply arrives — never infer it from a container
+    // listing, which the transient workspace bootstrap also satisfies
+    let mut replies = stack
+        .bus
+        .client()
+        .subscribe(commands::reply_subject(env_id)?.to_string())
+        .await?;
     let create_envelope =
         EventEnvelope::new("command-tests", json!({ "manifest": manifest.clone() }));
     publish_durable(&stack, &minter, "create", env_id, &create_envelope).await?;
-    let mut created = false;
-    for _ in 0..300 {
-        if stack.containers_of(env_id).await? == 1 {
-            created = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(created, "the durable create materialized the environment");
+    let create_reply = await_reply(&mut replies, create_envelope.id, "create").await?;
+    assert_eq!(
+        create_reply["outcome"]["Ok"]["env_id"],
+        json!(env_id.to_string()),
+        "the durable create materialized the environment: {create_reply}"
+    );
+    assert_eq!(stack.containers_of(env_id).await?, 1);
 
     // a second create envelope (different envelope id, same subject and
     // manifest): get-or-create — still one environment
     let second_create = EventEnvelope::new("command-tests", json!({ "manifest": manifest }));
     publish_durable(&stack, &minter, "create", env_id, &second_create).await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let second_reply = await_reply(&mut replies, second_create.id, "second create").await?;
+    assert_eq!(
+        second_reply["outcome"]["Ok"]["env_id"],
+        json!(env_id.to_string()),
+        "the second create replays the same record: {second_reply}"
+    );
     assert_eq!(
         stack.containers_of(env_id).await?,
         1,
@@ -1800,5 +1843,97 @@ async fn the_client_retries_honestly_and_recovers_results() -> TestResult<()> {
         !message.contains(&proof),
         "the timeout error never carries the proof"
     );
+    Ok(())
+}
+
+/// A secret-bearing manifest never reaches JetStream (ADR-0019): the
+/// reusable client refuses it before serialization — the stream stays
+/// empty, the store has no row, the engine has no container — and the
+/// face rejects it again, defensively, when an envelope bypasses the
+/// client. The credentials in these fixtures are generated, test-only
+/// values — never real secrets.
+#[tokio::test]
+async fn a_secret_bearing_manifest_never_reaches_the_bus() -> TestResult<()> {
+    use aioverload_sandbox::client::{CommandClient, IamProofMinter};
+    let stack = Stack::boot(Face::Durable).await?;
+    let owner = stack
+        .create_principal("owner", "cmd-owner-pass", &["events.sandbox"])
+        .await?;
+    let minter = IamProofMinter::new(&stack.iam_base, owner.token.clone())?;
+    let client =
+        CommandClient::new(stack.bus.clone(), Arc::new(minter)).with_source("client-tests");
+
+    // an obviously fake, test-only credential — never a real secret
+    let mut secret_manifest = manifest("secret-bearing");
+    secret_manifest.owner = owner.principal_id.to_string();
+    secret_manifest.bridge = Some(aioverload_sandbox::manifest::BridgeSpec {
+        image: "example/bridge:1.0.0".into(),
+        command: vec!["bridge".into()],
+        env: std::collections::BTreeMap::from([(
+            "NATS_URL".to_string(),
+            "nats://bridge:test-only-fake@nats:4222".to_string(),
+        )]),
+    });
+
+    // 1. the client refuses BEFORE anything is serialized or published:
+    //    the stream stays empty, the store has no row, the engine has no
+    //    container
+    let env_id = Uuid::now_v7();
+    let error = client
+        .create_env(env_id, Uuid::now_v7(), &secret_manifest)
+        .await
+        .expect_err("the client refuses a secret-bearing manifest");
+    let message = error.to_string();
+    assert!(message.contains("secret-bearing"), "{message}");
+    assert!(
+        message.contains("HTTP"),
+        "the refusal names the right face: {message}"
+    );
+    let stream = stack
+        .bus
+        .jetstream()
+        .get_stream(aioverload_sandbox::commands::DEFAULT_STREAM)
+        .await?;
+    let info = stream.info().await?;
+    assert_eq!(
+        info.state.messages, 0,
+        "the client published nothing: the command stream is empty"
+    );
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM environments WHERE env_id = $1")
+            .bind(env_id)
+            .fetch_optional(stack.store.pool())
+            .await?;
+    assert!(row.is_none(), "no get-or-create row was written: {row:?}");
+    assert_eq!(stack.containers_of(env_id).await?, 0);
+
+    // 2. defense in depth: an envelope that bypasses the client is
+    //    rejected by the face itself, and the refusal rides the correlated
+    //    reply channel — subscribe before publishing
+    let bypass_env = Uuid::now_v7();
+    let mut replies = stack
+        .bus
+        .client()
+        .subscribe(aioverload_sandbox::commands::reply_subject(bypass_env)?.to_string())
+        .await?;
+    let envelope = EventEnvelope::new(
+        "command-tests",
+        json!({ "manifest": secret_manifest.clone() }),
+    );
+    let face_minter = stack.minter(&owner);
+    publish_durable(&stack, &face_minter, "create", bypass_env, &envelope).await?;
+    let reply = await_reply(&mut replies, envelope.id, "secret-bearing create").await?;
+    let refusal = reply["outcome"]["Err"].as_str().unwrap_or_default();
+    assert!(
+        refusal.contains("bridge spec") && refusal.contains("HTTP"),
+        "the face rejects the secret-bearing manifest honestly: {reply}"
+    );
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM environments WHERE env_id = $1")
+            .bind(bypass_env)
+            .fetch_optional(stack.store.pool())
+            .await?;
+    assert!(row.is_none(), "the rejected create wrote no row: {row:?}");
+    assert_eq!(stack.containers_of(bypass_env).await?, 0);
     Ok(())
 }

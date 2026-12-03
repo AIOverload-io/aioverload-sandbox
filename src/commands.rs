@@ -23,6 +23,15 @@
 //! are committed as data (`contracts/commands.json`, regenerated with
 //! `UPDATE_CONTRACTS=1 cargo test`), payload schemas included.
 //!
+//! One payload rule is enforced on this face beyond the schema: a `create`
+//! whose manifest carries a bridge spec is **rejected** (ADR-0019). The
+//! spec's env is secret-bearing, and a JetStream-carried command would
+//! persist those secrets in the stream — the reusable client
+//! ([`crate::client::CommandClient`]) refuses such a manifest before it
+//! even serializes, and this face rejects it again defensively. The HTTP
+//! face — the documented ADR-0013 synchronous exception — is where
+//! secret-bearing environments are composed.
+//!
 //! # The composition — nothing is duplicated
 //!
 //! - **Identity, authorization, audit** ride the events crate's
@@ -754,6 +763,19 @@ impl CommandHandler {
             "create" => {
                 let command: CreateEnvCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("create", e))?;
+                // defense in depth (ADR-0019): the client refuses a
+                // secret-bearing manifest before serialization, and the
+                // face refuses it again here — a bridge spec's env carries
+                // the deployment's secrets, and this face never lets them
+                // reach the engine from a JetStream-carried command
+                if command.manifest.carries_secrets() {
+                    return Err(
+                        "the NATS command face rejects a manifest carrying a bridge spec: \
+                         it is secret-bearing and is composed through the sandbox HTTP face \
+                         (ADR-0013's documented synchronous exception, ADR-0019)"
+                            .to_string(),
+                    );
+                }
                 let outcome = ops::create_env(
                     &self.store,
                     &self.orchestrator,

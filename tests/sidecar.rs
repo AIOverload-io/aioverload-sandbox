@@ -639,6 +639,7 @@ async fn the_sidecar_topology_controls_the_nats_path() -> TestResult<()> {
                     pids: 256,
                 },
                 network: NetworkPolicy::default(),
+                bridge: None,
             },
             creator,
         )

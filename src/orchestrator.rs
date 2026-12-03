@@ -15,6 +15,20 @@
 //!   healthchecks, connection-info injection into the workspace, toolset
 //!   setup commands.
 //!
+//! ## The deployment group (ADR-0019)
+//!
+//! A manifest carrying a [`crate::manifest::BridgeSpec`] realizes an agent
+//! deployment group: one bridge container next to the environment, attached
+//! to the environment network (under the well-known alias `bridge`, the only
+//! address the agent dials) **and** to a second, per-deployment internal
+//! network — the bus — that nothing else in the group joins. The agent
+//! containers stay on the environment network alone: no route to the bus, no
+//! DNS for it. Both networks are engine-enforced `internal`, and the bridge
+//! carries the same isolation envelope as every other container. The whole
+//! group — bridge and bus network included — is labeled into the
+//! environment, so [`Orchestrator::destroy_env`] and the sweep reclaim it
+//! exactly like the rest.
+//!
 //! ## Egress policy
 //!
 //! The default — and, in v0, the only implemented mode — is **no egress**: the
@@ -114,6 +128,12 @@ const HEALTH_WAIT_FLOOR: Duration = Duration::from_secs(10);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Prefix of every network, volume and container the orchestrator creates.
 pub const NAME_PREFIX: &str = "aioverload";
+/// The bridge container's user: the same non-root uid the toolsets run as.
+pub const BRIDGE_USER: &str = "65534";
+/// The bridge's network alias on the environment network: the one address
+/// the agent dials (ADR-0019 — the bridge never initiates connections into
+/// the environment).
+pub const BRIDGE_ALIAS: &str = "bridge";
 
 /// The container orchestrator: [`Docker`] plus the two catalogs.
 #[derive(Clone)]
@@ -439,6 +459,41 @@ impl Orchestrator {
         // network, exactly CHOWN — anything else is a bug, refused loudly
         isolation::verify_bootstrap(&bootstrap.host_config, &bootstrap.user)?;
 
+        // --- the bridge sidecar (ADR-0019) ---------------------------------
+        // one container, the only one attached to both the environment
+        // network and the deployment's bus network; the same isolation
+        // envelope as every other container, and no mounts at all — the
+        // bridge never touches the agent's workspace
+        let (bus_network_name, bridge) = match &manifest.bridge {
+            Some(spec) => {
+                let host_config = isolation::envelope(&manifest.limits);
+                isolation::verify(&host_config, BRIDGE_USER, &[])?;
+                let mut labels = isolation::env_labels(
+                    env_id,
+                    &manifest.name,
+                    &manifest.owner,
+                    creator,
+                    created_at,
+                    isolation::ROLE_BRIDGE,
+                );
+                labels.insert(isolation::LABEL_ENTRY.into(), "bridge".into());
+                let container = PlannedContainer {
+                    name: format!("{NAME_PREFIX}-{}-{hex}-bridge", manifest.name),
+                    image: spec.image.clone(),
+                    user: BRIDGE_USER.into(),
+                    env: env_lines(&spec.env),
+                    cmd: spec.command.clone(),
+                    working_dir: None,
+                    host_config,
+                    labels,
+                    healthcheck: None,
+                    aliases: vec![BRIDGE_ALIAS.into()],
+                };
+                (Some(self.bus_network_name(env_id)), Some(container))
+            }
+            None => (None, None),
+        };
+
         Ok(EnvPlan {
             env_id,
             creator,
@@ -446,11 +501,13 @@ impl Orchestrator {
             owner: manifest.owner.clone(),
             created_at,
             network_name,
+            bus_network_name,
             workspace_volume,
             primary_user,
             bootstrap,
             toolsets,
             services: service_plans,
+            bridge,
         })
     }
 
@@ -515,6 +572,9 @@ impl Orchestrator {
         let mut images: Vec<String> = vec![plan.bootstrap.image.clone()];
         images.extend(plan.toolsets.iter().map(|t| t.container.image.clone()));
         images.extend(plan.services.iter().map(|s| s.container.image.clone()));
+        if let Some(bridge) = &plan.bridge {
+            images.push(bridge.image.clone());
+        }
         for image in images {
             self.ensure_image(&image).await?;
         }
@@ -542,6 +602,28 @@ impl Orchestrator {
                     plan.network_name
                 )
             })?;
+
+        // the deployment group's bus network: internal too, and only the
+        // bridge ever joins it
+        if let Some(bus_network) = &plan.bus_network_name {
+            let bus_labels = isolation::env_labels(
+                plan.env_id,
+                &plan.name,
+                &plan.owner,
+                plan.creator,
+                plan.created_at,
+                isolation::ROLE_BRIDGE,
+            );
+            self.docker
+                .create_network(NetworkCreateRequest {
+                    name: bus_network.clone(),
+                    internal: Some(true),
+                    labels: Some(bus_labels),
+                    ..NetworkCreateRequest::default()
+                })
+                .await
+                .map_err(|e| format!("failed to create the bus network {bus_network}: {e}"))?;
+        }
 
         // workspace volume
         let volume_labels = isolation::env_labels(
@@ -602,6 +684,25 @@ impl Orchestrator {
             if let Some(check) = service.entry.healthcheck.as_ref() {
                 self.wait_healthy(&id, check).await?;
             }
+        }
+
+        // the bridge: the only container attached to both networks — the
+        // environment network under its well-known alias, the bus network
+        // without one
+        if let Some(bridge) = &plan.bridge {
+            let bus_network = plan
+                .bus_network_name
+                .as_ref()
+                .ok_or("a bridge is planned without its bus network")?;
+            let endpoints = vec![
+                (plan.network_name.clone(), bridge.aliases.clone()),
+                (bus_network.clone(), Vec::new()),
+            ];
+            let id = self.create_container_on(bridge, &endpoints).await?;
+            self.docker
+                .start_container(&id, None)
+                .await
+                .map_err(|e| format!("failed to start {}: {e}", bridge.name))?;
         }
 
         // connection info into the workspace, readable by the toolset user
@@ -728,21 +829,40 @@ impl Orchestrator {
         container: &PlannedContainer,
         network: &str,
     ) -> SharedResult<String> {
+        if network == "none" {
+            return self.create_container_on(container, &[]).await;
+        }
+        let endpoints = [(network.to_string(), container.aliases.clone())];
+        self.create_container_on(container, &endpoints).await
+    }
+
+    /// Creates one planned container attached to every given network —
+    /// `(network name, aliases)` per endpoint, empty aliases meaning none —
+    /// and returns the engine-assigned container id. No endpoint at all is
+    /// the bootstrap's shape (its host network mode is `none`). The bridge
+    /// is the only planned container with two endpoints (ADR-0019).
+    async fn create_container_on(
+        &self,
+        container: &PlannedContainer,
+        endpoints: &[(String, Vec<String>)],
+    ) -> SharedResult<String> {
         use bollard::models::ContainerCreateBody;
         use bollard::models::EndpointSettings;
         use bollard::models::NetworkingConfig;
 
-        let networking_config = if network == "none" {
+        let networking_config = if endpoints.is_empty() {
             None
         } else {
-            let mut endpoints = HashMap::new();
-            let mut endpoint = EndpointSettings::default();
-            if !container.aliases.is_empty() {
-                endpoint.aliases = Some(container.aliases.clone());
+            let mut map = HashMap::new();
+            for (network, aliases) in endpoints {
+                let mut endpoint = EndpointSettings::default();
+                if !aliases.is_empty() {
+                    endpoint.aliases = Some(aliases.clone());
+                }
+                map.insert(network.clone(), endpoint);
             }
-            endpoints.insert(network.to_string(), endpoint);
             Some(NetworkingConfig {
-                endpoints_config: Some(endpoints),
+                endpoints_config: Some(map),
             })
         };
 
@@ -874,8 +994,59 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Removes one network of the group, disconnecting whatever endpoints
+    /// remain first: the network is the group's own resource, so a leftover
+    /// endpoint — a platform attachment on the bus, say — must not leak it
+    /// (the sweep would retry the destroy forever). The endpoint's
+    /// container is left running, only detached. A network that vanished
+    /// mid-destroy is not a failure.
+    async fn remove_network(&self, name: &str) -> SharedResult<()> {
+        match self.docker.remove_network(name).await {
+            Ok(()) => return Ok(()),
+            Err(e) if vanished(&e.to_string()) => return Ok(()),
+            Err(e) if !e.to_string().contains("active endpoints") => {
+                return Err(format!("failed to remove the network {name}: {e}").into());
+            }
+            Err(_) => {}
+        }
+        let inspect = self
+            .docker
+            .inspect_network(
+                name,
+                Some(bollard::query_parameters::InspectNetworkOptionsBuilder::default().build()),
+            )
+            .await
+            .map_err(|e| {
+                format!("failed to inspect the network {name} before disconnecting it: {e}")
+            })?;
+        for (container, _) in inspect.containers.unwrap_or_default() {
+            self.docker
+                .disconnect_network(
+                    name,
+                    bollard::models::NetworkDisconnectRequest {
+                        container: container.clone(),
+                        force: Some(true),
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    format!("failed to disconnect {container} from the network {name}: {e}")
+                })?;
+        }
+        self.docker
+            .remove_network(name)
+            .await
+            .map_err(|e| format!("failed to remove the network {name}: {e}"))?;
+        Ok(())
+    }
+
     /// Destroys an environment: every labeled container, every labeled
-    /// volume, and the network. Nothing is left behind silently.
+    /// volume, and the network — the bus network of a deployment group
+    /// included, so a stopped bridge is swept with its group. A network
+    /// that still has endpoints (a platform attachment on the bus) is
+    /// disconnected first: the network is the group's own resource and
+    /// must not leak; the attached containers are left running. Nothing
+    /// is left behind silently.
     ///
     /// Removal is best-effort across resources — one stuck volume does not
     /// spare the containers — but honest about the outcome: any removal
@@ -895,14 +1066,15 @@ impl Orchestrator {
             let containers = self.env_containers(env_id).await?;
             let volumes = self.env_volumes(env_id).await?;
             let network = self.network_name(env_id);
+            let bus_network = self.bus_network_name(env_id);
             if containers.is_empty() && volumes.is_empty() {
-                let network_exists = self
+                let networks = self
                     .docker
                     .list_networks(Some(ListNetworksOptionsBuilder::default().build()))
                     .await
-                    .map(|networks| networks.iter().any(|n| n.name == Some(network.clone())))
-                    .unwrap_or(false);
-                if !network_exists {
+                    .unwrap_or_default();
+                let exists = |name: &str| networks.iter().any(|n| n.name.as_deref() == Some(name));
+                if !exists(&network) && !exists(&bus_network) {
                     return Err(format!("no such environment: {env_id}").into());
                 }
             }
@@ -932,10 +1104,10 @@ impl Orchestrator {
                     failures.push(format!("volume {volume}: {e}"));
                 }
             }
-            if let Err(e) = self.docker.remove_network(&network).await
-                && !vanished(&e.to_string())
-            {
-                failures.push(format!("network {network}: {e}"));
+            for name in [&network, &bus_network] {
+                if let Err(e) = self.remove_network(name).await {
+                    failures.push(format!("network {name}: {e}"));
+                }
             }
             if failures.is_empty() {
                 Ok(())
@@ -1258,6 +1430,16 @@ impl Orchestrator {
         format!("{NAME_PREFIX}-net-{hex}")
     }
 
+    /// The name of the deployment group's bus network — the second internal
+    /// network only the bridge joins (ADR-0019). It exists on the engine
+    /// only for environments whose manifest carried a bridge spec; the name
+    /// is derived either way so teardown needs no lookup.
+    #[must_use]
+    pub fn bus_network_name(&self, env_id: Uuid) -> String {
+        let hex = env_id.simple().to_string();
+        format!("{NAME_PREFIX}-bus-{hex}")
+    }
+
     /// The primary toolset container of one environment.
     ///
     /// # Errors
@@ -1345,6 +1527,10 @@ pub struct EnvPlan {
     pub created_at: DateTime<Utc>,
     /// Name of the internal environment network.
     pub network_name: String,
+    /// Name of the deployment group's bus network — the second internal
+    /// network only the bridge joins; `Some` exactly when the manifest
+    /// carried a bridge spec (ADR-0019).
+    pub bus_network_name: Option<String>,
     /// Name of the shared workspace volume.
     pub workspace_volume: String,
     /// The uid of the primary toolset's user (the workspace owner).
@@ -1355,10 +1541,12 @@ pub struct EnvPlan {
     pub toolsets: Vec<PlannedToolset>,
     /// The planned service containers, in manifest order.
     pub services: Vec<PlannedService>,
+    /// The planned bridge sidecar, when the manifest carries a bridge spec.
+    pub bridge: Option<PlannedContainer>,
 }
 
 /// One planned container: everything the engine needs, nothing more.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PlannedContainer {
     /// Container name (unique: derived from the environment id).
     pub name: String,
@@ -1380,6 +1568,31 @@ pub struct PlannedContainer {
     pub healthcheck: Option<HealthConfig>,
     /// Network aliases (service ids are their DNS names).
     pub aliases: Vec<String>,
+}
+
+impl std::fmt::Debug for PlannedContainer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // env lines carry credentials (generated service passwords, the
+        // bridge's deployment secrets): print the variable names, never
+        // the values
+        let env_names: Vec<&str> = self
+            .env
+            .iter()
+            .map(|line| line.split('=').next().unwrap_or(line.as_str()))
+            .collect();
+        f.debug_struct("PlannedContainer")
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("user", &self.user)
+            .field("env", &env_names)
+            .field("cmd", &self.cmd)
+            .field("working_dir", &self.working_dir)
+            .field("host_config", &self.host_config)
+            .field("labels", &self.labels)
+            .field("healthcheck", &self.healthcheck)
+            .field("aliases", &self.aliases)
+            .finish()
+    }
 }
 
 /// One planned toolset container.
@@ -1748,6 +1961,7 @@ mod tests {
             services: services.iter().map(|s| ServiceRequest::new(*s)).collect(),
             limits: Default::default(),
             network: NetworkPolicy::default(),
+            bridge: None,
         }
     }
 
@@ -2150,6 +2364,111 @@ mod tests {
             .unwrap();
         assert_eq!(plan.services[0].container.aliases, vec!["redis"]);
         assert_eq!(plan.services[0].connection.host, "redis");
+    }
+
+    /// A manifest carrying a bridge spec, with an obviously fake test
+    /// credential — never a real secret, in fixtures or anywhere else.
+    fn bridge_manifest() -> Manifest {
+        let mut manifest = manifest(&["shell"], &[]);
+        manifest.bridge = Some(crate::manifest::BridgeSpec {
+            image: "example/bridge:1.0.0".into(),
+            command: vec!["bridge-bin".into(), "--serve".into()],
+            env: std::collections::BTreeMap::from([(
+                "NATS_URL".to_string(),
+                "nats://bridge:test-only-fake@nats:4222".to_string(),
+            )]),
+        });
+        manifest
+    }
+
+    #[test]
+    fn no_bridge_means_no_bus_network_and_no_bridge_container() {
+        let orchestrator = orchestrator();
+        let plan = orchestrator
+            .plan_env(&manifest(&["shell"], &[]), creator())
+            .unwrap();
+        assert_eq!(plan.bus_network_name, None);
+        assert!(plan.bridge.is_none());
+    }
+
+    #[test]
+    fn a_bridge_spec_plans_the_bus_network_and_the_dual_homed_bridge() {
+        let orchestrator = orchestrator();
+        let plan = orchestrator
+            .plan_env(&bridge_manifest(), creator())
+            .unwrap();
+        let hex = &plan.env_id.simple().to_string();
+        assert_eq!(
+            plan.bus_network_name.as_deref(),
+            Some(format!("aioverload-bus-{hex}").as_str()),
+            "the bus network is per-deployment"
+        );
+        let bridge = plan.bridge.as_ref().expect("the bridge is planned");
+        assert_eq!(bridge.image, "example/bridge:1.0.0");
+        assert_eq!(bridge.cmd, vec!["bridge-bin", "--serve"]);
+        assert_eq!(
+            bridge.env,
+            vec!["NATS_URL=nats://bridge:test-only-fake@nats:4222"],
+            "the bridge-only env comes from the spec, verbatim"
+        );
+        assert_eq!(bridge.user, BRIDGE_USER, "non-root like every container");
+        assert_eq!(bridge.aliases, vec![BRIDGE_ALIAS]);
+        assert!(
+            bridge
+                .host_config
+                .binds
+                .as_ref()
+                .is_none_or(|binds| binds.is_empty()),
+            "the bridge never mounts the agent's workspace"
+        );
+        isolation::verify(&bridge.host_config, &bridge.user, &[])
+            .expect("the bridge carries the same isolation envelope");
+        assert_eq!(
+            bridge.labels.get(isolation::LABEL_ROLE).map(String::as_str),
+            Some(isolation::ROLE_BRIDGE)
+        );
+        assert_eq!(
+            bridge.labels.get(isolation::LABEL_ENV).map(String::as_str),
+            Some(plan.env_id.to_string().as_str()),
+            "the bridge is labeled into the group, so destroy and the sweep find it"
+        );
+        assert_eq!(
+            bridge
+                .labels
+                .get(isolation::LABEL_CREATOR)
+                .map(String::as_str),
+            Some(plan.creator.to_string().as_str())
+        );
+        assert!(
+            !bridge.labels.contains_key(isolation::LABEL_SERVICES_INFO),
+            "connection info stays on the primary toolset container"
+        );
+    }
+
+    #[test]
+    fn the_planned_bridge_debug_never_prints_a_secret_value() {
+        let orchestrator = orchestrator();
+        let plan = orchestrator
+            .plan_env(&bridge_manifest(), creator())
+            .unwrap();
+        let printed = format!("{plan:?}");
+        assert!(
+            printed.contains("NATS_URL"),
+            "names stay readable: {printed}"
+        );
+        assert!(
+            !printed.contains("test-only-fake"),
+            "no env value ever prints: {printed}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_bridge_spec_fails_at_plan_time() {
+        let orchestrator = orchestrator();
+        let mut bad = bridge_manifest();
+        bad.bridge.as_mut().unwrap().image = "  ".into();
+        let err = orchestrator.plan_env(&bad, creator()).unwrap_err();
+        assert!(err.to_string().contains("bridge.image"), "{err}");
     }
 
     #[test]

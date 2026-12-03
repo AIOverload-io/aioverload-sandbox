@@ -35,6 +35,7 @@ fn manifest(name: &str, toolset: &str) -> Manifest {
             pids: 256,
         },
         network: NetworkPolicy::default(),
+        bridge: None,
     }
 }
 

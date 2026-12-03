@@ -275,6 +275,7 @@ fn manifest(name: &str) -> Manifest {
             pids: 128,
         },
         network: NetworkPolicy::default(),
+        bridge: None,
     }
 }
 
@@ -1060,5 +1061,113 @@ async fn a_transient_engine_error_never_frees_the_id() -> TestResult<()> {
     ops::destroy(&stack.store, &stack.orchestrator, env_id, None)
         .await
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A bridge-carrying manifest is persisted redacted (ADR-0019): the
+/// get-or-create row never holds the secret values — only the variable
+/// names — while the conflict hash still covers the full manifest, so
+/// get-or-create identity is unaffected. The credentials in this fixture
+/// are generated, test-only values — never real secrets.
+#[tokio::test]
+async fn a_bridge_manifest_is_stored_redacted() -> TestResult<()> {
+    use aioverload_sandbox::manifest::BridgeSpec;
+    use aioverload_sandbox::toolsets::PYTHON_UV;
+
+    let mut stack = Stack::boot().await?;
+    let creator = Uuid::now_v7();
+    let env_id = Uuid::now_v7();
+    stack.track(env_id);
+    let mut manifest = manifest("bridge-stored");
+    manifest.bridge = Some(BridgeSpec {
+        image: PYTHON_UV.image.into(),
+        command: vec![
+            "python3".into(),
+            "-m".into(),
+            "http.server".into(),
+            "9000".into(),
+        ],
+        env: std::collections::BTreeMap::from([
+            (
+                "NATS_URL".to_string(),
+                "nats://bridge:test-only-fake@nats:4222".to_string(),
+            ),
+            ("API_KEY".to_string(), "test-only-fake-key".to_string()),
+        ]),
+    });
+
+    let created = ops::create_env(
+        &stack.store,
+        &stack.orchestrator,
+        &manifest,
+        creator,
+        Some(env_id),
+    )
+    .await?;
+    assert!(created.was_executed(), "the group is realized");
+    assert_eq!(
+        stack.containers_of(env_id).await?,
+        2,
+        "the toolset container and the bridge container"
+    );
+
+    // the stored manifest never holds the secret values
+    let stored: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT manifest FROM environments WHERE env_id = $1")
+            .bind(env_id)
+            .fetch_optional(stack.store.pool())
+            .await?;
+    let stored = stored
+        .map(|(manifest,)| manifest)
+        .expect("the get-or-create row exists");
+    let text = stored.to_string();
+    assert!(
+        text.contains("NATS_URL") && text.contains("API_KEY"),
+        "the variable names survive for operators: {text}"
+    );
+    assert!(
+        !text.contains("test-only-fake"),
+        "no secret value is ever persisted: {text}"
+    );
+    assert!(
+        text.contains(aioverload_sandbox::manifest::REDACTED),
+        "the values are the redaction marker: {text}"
+    );
+
+    // the replay is unaffected: same id, same manifest answers the record
+    let replay = ops::create_env(
+        &stack.store,
+        &stack.orchestrator,
+        &manifest,
+        creator,
+        Some(env_id),
+    )
+    .await?;
+    assert!(
+        !replay.was_executed(),
+        "the same manifest replays the stored record"
+    );
+
+    // the conflict hash covers the full manifest: same id with a different
+    // secret is an honest conflict, never a silent replay
+    let mut different = manifest.clone();
+    different
+        .bridge
+        .as_mut()
+        .expect("the bridge spec")
+        .env
+        .insert("API_KEY".to_string(), "test-only-fake-key-2".to_string());
+    let conflict = ops::create_env(
+        &stack.store,
+        &stack.orchestrator,
+        &different,
+        creator,
+        Some(env_id),
+    )
+    .await;
+    assert!(
+        matches!(conflict, Err(OpsError::Conflict(_))),
+        "a different secret under the same id conflicts: {conflict:?}"
+    );
     Ok(())
 }

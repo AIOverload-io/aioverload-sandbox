@@ -43,6 +43,7 @@
 //!     services: vec!["postgres".into()],
 //!     limits: ResourceLimits::default(),
 //!     network: NetworkPolicy::default(),
+//!     bridge: None,
 //! }).await?;
 //!
 //! // run a command inside, collect its output and exit code

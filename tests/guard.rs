@@ -273,7 +273,9 @@ async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
 /// bus — every started container is pushed into `started`, so a boot
 /// failure lets the caller clean up.
 async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> TestResult<Stack> {
-    let run = std::process::id();
+    // unique per boot: several tests of this binary boot stacks
+    // concurrently, and the container names must never collide
+    let run = format!("{}-{}", std::process::id(), Uuid::now_v7().simple());
     let postgres = start_container(
         docker,
         &format!("sandbox-guard-pg-{run}"),
@@ -563,6 +565,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         services: vec![],
         limits: ResourceLimits::default(),
         network: NetworkPolicy::default(),
+        bridge: None,
     };
     let record = admin_client.create_env(&manifest).await?;
     stack.envs.push(record.env_id);
@@ -646,6 +649,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         services: vec![],
         limits: ResourceLimits::default(),
         network: NetworkPolicy::default(),
+        bridge: None,
     };
     let plain_record = plain_client.create_env(&plain_manifest).await?;
     stack.envs.push(plain_record.env_id);
@@ -1000,6 +1004,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         services: vec![],
         limits: ResourceLimits::default(),
         network: NetworkPolicy::default(),
+        bridge: None,
     };
     let agent_record = agent_client.create_env(&agent_manifest).await?;
     stack.envs.push(agent_record.env_id);
@@ -1273,5 +1278,131 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         "the sandbox's freshness reads are audited by iam itself"
     );
 
+    Ok(())
+}
+
+/// The HTTP face accepts a secret-bearing bridge spec — the documented
+/// ADR-0013 synchronous exception (ADR-0019): the deployment group is
+/// realized through the guarded route, and neither the response body nor
+/// the record carries a secret value. The credential in this fixture is a
+/// generated, test-only value — never a real secret.
+#[tokio::test]
+async fn the_http_face_accepts_a_secret_bearing_bridge_spec() -> TestResult<()> {
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?;
+    let docker = docker
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+    let mut started: Vec<Container> = Vec::new();
+    let boot = boot_stack(&docker, &mut started).await;
+    let mut stack = match boot {
+        Ok(stack) => stack,
+        Err(error) => {
+            for container in &started {
+                remove_container(&docker, &container.name).await;
+            }
+            return Err(error);
+        }
+    };
+    let decided = http_bridge_scenario(&mut stack).await;
+    let torn_down = stack.teardown().await;
+    decided?;
+    torn_down?;
+    Ok(())
+}
+
+/// The bridge-spec acceptance scenario: POST the manifest, read the group
+/// back from the engine, exercise the environment.
+async fn http_bridge_scenario(stack: &mut Stack) -> TestResult<()> {
+    let env_id = Uuid::now_v7();
+    let manifest = Manifest {
+        name: "guard-bridge".into(),
+        owner: "integration-test".into(),
+        toolsets: vec!["shell".into()],
+        services: vec![],
+        limits: ResourceLimits::default(),
+        network: NetworkPolicy::default(),
+        bridge: Some(aioverload_sandbox::manifest::BridgeSpec {
+            image: aioverload_sandbox::toolsets::PYTHON_UV.image.into(),
+            command: vec![
+                "python3".into(),
+                "-m".into(),
+                "http.server".into(),
+                "9000".into(),
+            ],
+            env: std::collections::BTreeMap::from([(
+                "NATS_URL".to_string(),
+                "nats://bridge:test-only-fake@nats:4222".to_string(),
+            )]),
+        }),
+    };
+    // the raw response body, so what the face returns is inspected verbatim
+    let response = reqwest::Client::new()
+        .post(format!("{}/v0/envs?env_id={env_id}", stack.sandbox_base))
+        .bearer_auth(&stack.admin.token)
+        .json(&manifest)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    assert_eq!(
+        status, 201,
+        "the HTTP face accepts the secret-bearing spec: {body}"
+    );
+    assert!(
+        !body.contains("test-only-fake"),
+        "the response never carries the secret: {body}"
+    );
+    let record: aioverload_sandbox::orchestrator::EnvRecord = serde_json::from_str(&body)?;
+    stack.envs.push(record.env_id);
+
+    // the bridge container exists, labeled into the group, on both networks
+    let mut filters = std::collections::HashMap::new();
+    filters.insert(
+        "label",
+        vec![aioverload_sandbox::isolation::LABEL_MANAGED.to_string()],
+    );
+    let containers = stack
+        .docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::default()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await?;
+    let bridge = containers
+        .iter()
+        .find(|summary| {
+            let labels = summary.labels.clone().unwrap_or_default();
+            labels.get(aioverload_sandbox::isolation::LABEL_ENV) == Some(&env_id.to_string())
+                && labels
+                    .get(aioverload_sandbox::isolation::LABEL_ROLE)
+                    .map(String::as_str)
+                    == Some(aioverload_sandbox::isolation::ROLE_BRIDGE)
+        })
+        .and_then(|summary| summary.names.clone())
+        .and_then(|names| names.first().cloned())
+        .map(|name| name.trim_start_matches('/').to_string())
+        .expect("the bridge container is realized");
+    let inspect = stack.docker.inspect_container(&bridge, None).await?;
+    let mut networks: Vec<String> = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.networks.clone())
+        .map(|networks| networks.into_keys().collect())
+        .unwrap_or_default();
+    networks.sort();
+    assert_eq!(
+        networks.len(),
+        2,
+        "the bridge is dual-homed (environment + bus): {networks:?}"
+    );
+
+    // the environment itself works through the guarded routes
+    let admin = stack.client(&stack.admin)?;
+    let outcome = admin.exec(record.env_id, vec!["true".into()]).await?;
+    assert_eq!(outcome.exit_code, 0, "the agent environment execs");
     Ok(())
 }

@@ -26,6 +26,7 @@ async fn main() -> SharedResult<()> {
         services: vec!["postgres".into()],
         limits: ResourceLimits::default(),
         network: NetworkPolicy::default(),
+        bridge: None,
     }).await?;
 
     let outcome = client.exec(record.env_id, vec!["uv".into(), "--version".into()]).await?;
@@ -54,8 +55,15 @@ An environment is fully described by one manifest, validated up front so a bad o
 | `services` | attached-service catalog ids plus per-env options | all known, no duplicates |
 | `limits` | `cpus` (≤ 16), `memory_mb` (64–16384), `pids` (32–4096) | bounds enforced |
 | `network` | `allowed_hosts` — see the egress policy below | DNS syntax, validated |
+| `bridge` | optional bridge sidecar of an agent deployment (ADR-0019): `image`, `command`, bridge-only `env` | image non-empty, env names `[A-Za-z_][A-Za-z0-9_]*` |
 
 Defaults: 2 CPUs, 2048 MiB, 512 pids.
+
+## The deployment group (ADR-0019)
+
+A manifest carrying a `bridge` spec realizes an agent deployment group: one bridge container next to the environment, attached to the environment network (under the well-known alias `bridge`, the only address the agent dials) **and** to a second, per-deployment internal network — the bus — that nothing else in the group joins. The agent containers stay on the environment network alone: no route to the bus, no DNS for it. Both networks are engine-enforced `internal`, the bridge carries the same isolation envelope as every other container (non-root, read-only root filesystem, limits, never privileged) and never mounts the workspace. The whole group — bridge and bus network included — is labeled into the environment, so `destroy_env` and the garbage collector reclaim it exactly like the rest; a stopped bridge changes nothing to the teardown.
+
+The bridge spec's `env` is **secret-bearing** (the deployment's credentials), so three rules hold: its `Debug` prints variable names with every value redacted; a manifest carrying one never rides the NATS command face — `CommandClient::create_env` refuses it before serialization (nothing is ever published) and the command handler rejects it again defensively, so no secret enters JetStream; the HTTP face — the documented ADR-0013 synchronous exception — accepts it, and the get-or-create row persists only the redacted form. Non-sensitive manifests keep the NATS face by default. `tests/deployment.rs` proves the topology on the real engine.
 
 ## The catalogs (data, never code)
 
