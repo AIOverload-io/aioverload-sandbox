@@ -400,6 +400,13 @@ impl Orchestrator {
             // same bite at create time: no planned toolset container may
             // escape the envelope, whatever the catalog entry says
             isolation::verify(&host_config, &entry.user, &[])?;
+            // the manifest's declarative per-toolset env merges over the
+            // catalog entry's: deterministic (BTreeMap order), the manifest
+            // wins a key conflict
+            let mut env = entry.env.clone();
+            if let Some(extra) = manifest.toolset_env.get(&entry.id) {
+                env.extend(extra.clone());
+            }
             let mut extra = BTreeMap::new();
             if primary {
                 extra.insert(
@@ -412,7 +419,7 @@ impl Orchestrator {
                 name,
                 image: entry.image.clone(),
                 user: entry.user.clone(),
-                env: env_lines(&entry.env),
+                env: env_lines(&env),
                 cmd: vec!["tail".into(), "-f".into(), "/dev/null".into()],
                 // never set the container working dir to the workspace
                 // mountpoint: the engine creates a missing working directory
@@ -1958,6 +1965,7 @@ mod tests {
             name: "demo".into(),
             owner: "launcher".into(),
             toolsets: toolsets.iter().map(|s| (*s).to_string()).collect(),
+            toolset_env: BTreeMap::new(),
             services: services.iter().map(|s| ServiceRequest::new(*s)).collect(),
             limits: Default::default(),
             network: NetworkPolicy::default(),
@@ -2022,6 +2030,63 @@ mod tests {
         assert!(
             plan.bootstrap.cmd[2].contains("chmod 1777 /workspace"),
             "the bootstrap chowns the workspace to the primary toolset user"
+        );
+    }
+
+    #[test]
+    fn planning_merges_toolset_env_over_the_catalog_entry() {
+        let orchestrator = orchestrator();
+        let mut manifest = manifest(&["python-uv", "shell"], &[]);
+        manifest.toolset_env.insert(
+            "python-uv".into(),
+            BTreeMap::from([
+                ("DEPLOYMENT_ID".to_string(), "dep-test".to_string()),
+                // a key the catalog also sets: the manifest wins
+                ("HOME".to_string(), "/tmp/elsewhere".to_string()),
+            ]),
+        );
+        let plan = orchestrator.plan_env(&manifest, creator()).unwrap();
+
+        let primary = &plan.toolsets[0];
+        assert_eq!(primary.container.image, crate::toolsets::PYTHON_UV.image);
+        assert!(
+            primary
+                .container
+                .env
+                .contains(&"DEPLOYMENT_ID=dep-test".to_string()),
+            "the manifest's pair lands in the primary container: {:?}",
+            primary.container.env
+        );
+        assert!(
+            primary
+                .container
+                .env
+                .contains(&"HOME=/tmp/elsewhere".to_string()),
+            "the manifest wins a key conflict over the catalog"
+        );
+        assert!(
+            primary
+                .container
+                .env
+                .contains(&"UV_CACHE_DIR=/tmp/uv".to_string()),
+            "the catalog's untouched pairs survive the merge"
+        );
+        // exactly one HOME line: the merge replaced, never duplicated
+        assert_eq!(
+            primary
+                .container
+                .env
+                .iter()
+                .filter(|line| line.starts_with("HOME="))
+                .count(),
+            1
+        );
+
+        let shell = &plan.toolsets[1];
+        assert_eq!(
+            shell.container.env,
+            vec!["HOME=/tmp".to_string()],
+            "a toolset the manifest does not name keeps the catalog env alone"
         );
     }
 

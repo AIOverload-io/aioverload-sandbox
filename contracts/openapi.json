@@ -1061,7 +1061,7 @@
       },
       "Manifest": {
         "type": "object",
-        "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n    bridge: None,\n};\nmanifest.validate().unwrap();\n```",
+        "description": "The declarative environment definition: toolsets, attached services,\nresource limits and network policy.\n\n# Examples\n\n```\nuse std::collections::BTreeMap;\n\nuse aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};\n\nlet manifest = Manifest {\n    name: \"demo\".into(),\n    owner: \"launcher\".into(),\n    toolsets: vec![\"python-uv\".into()],\n    toolset_env: BTreeMap::new(),\n    services: vec![],\n    limits: ResourceLimits::default(),\n    network: NetworkPolicy::default(),\n    bridge: None,\n};\nmanifest.validate().unwrap();\n```",
         "required": [
           "name",
           "owner",
@@ -1101,6 +1101,22 @@
               "$ref": "#/components/schemas/ServiceRequest"
             },
             "description": "Attached-service catalog ids with their per-environment options."
+          },
+          "toolset_env": {
+            "type": "object",
+            "description": "Declarative per-toolset environment, keyed by toolset id: each entry's\npairs merge over the catalog entry's own `env` when that toolset's\ncontainer is planned — deterministic (sorted keys), the manifest wins\na key conflict.\n\nValues MUST be non-secret — a deployment coordinate like\n`DEPLOYMENT_ID`, never a credential: they travel on every face, the\nNATS command face and JetStream included, and persist unredacted in\nthe get-or-create row. The platform does not inspect values for\ncredentials — the rule binds the caller, not the validator. The\nbridge spec's `env` stays the only secret channel, its HTTP-only\ninvariant unchanged.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "toolsets": {
             "type": "array",

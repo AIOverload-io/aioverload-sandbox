@@ -52,12 +52,15 @@ An environment is fully described by one manifest, validated up front so a bad o
 | `name` | environment name, part of resource names | lowercase `[a-z0-9][a-z0-9-]`, ≤ 48 chars |
 | `owner` | a display label for the environment's human owner (the *platform* owner is the creating principal, recorded from the guard-verified token) | non-empty |
 | `toolsets` | catalog ids, in order; the first is the primary exec target | ≥ 1, all known |
+| `toolset_env` | per-toolset environment, keyed by toolset id; merged over the catalog entry's `env` when the container is planned (deterministic, the manifest wins a key conflict) | declared toolsets only, names `[A-Za-z_][A-Za-z0-9_]*`, values free of NUL/line breaks |
 | `services` | attached-service catalog ids plus per-env options | all known, no duplicates |
 | `limits` | `cpus` (≤ 16), `memory_mb` (64–16384), `pids` (32–4096) | bounds enforced |
 | `network` | `allowed_hosts` — see the egress policy below | DNS syntax, validated |
 | `bridge` | optional bridge sidecar of an agent deployment (ADR-0019): `image`, `command`, bridge-only `env` | image non-empty, env names `[A-Za-z_][A-Za-z0-9_]*` |
 
 Defaults: 2 CPUs, 2048 MiB, 512 pids.
+
+`toolset_env` values MUST be non-secret — a deployment coordinate like `DEPLOYMENT_ID`, never a credential: they travel on every face, the NATS command face and JetStream included, and persist unredacted in the get-or-create row. The platform does not inspect values for credentials — the rule binds the caller, not the validator. The bridge spec's `env` stays the only secret channel, with the HTTP-only invariant below unchanged.
 
 ## The deployment group (ADR-0019)
 

@@ -40,6 +40,7 @@
 //!     name: "demo".into(),
 //!     owner: "launcher".into(),
 //!     toolsets: vec!["python-uv".into()],
+//!     toolset_env: Default::default(),
 //!     services: vec!["postgres".into()],
 //!     limits: ResourceLimits::default(),
 //!     network: NetworkPolicy::default(),

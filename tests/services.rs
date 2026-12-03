@@ -31,6 +31,7 @@ fn manifest(name: &str, services: &[&str]) -> Manifest {
         name: name.into(),
         owner: "service-tests".into(),
         toolsets: vec!["python-uv".into()],
+        toolset_env: Default::default(),
         services: services.iter().map(|id| ServiceRequest::new(*id)).collect(),
         limits: ResourceLimits {
             cpus: 1.0,

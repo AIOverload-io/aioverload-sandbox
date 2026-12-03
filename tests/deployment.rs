@@ -451,6 +451,7 @@ fn group_manifest(name: &str, bridge: BridgeSpec) -> Manifest {
         name: name.into(),
         owner: "deployment-tests".into(),
         toolsets: vec!["python-uv".into()],
+        toolset_env: Default::default(),
         services: vec![],
         limits: ResourceLimits {
             cpus: 1.0,

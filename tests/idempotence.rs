@@ -268,6 +268,7 @@ fn manifest(name: &str) -> Manifest {
         name: name.into(),
         owner: "idempotence-tests".into(),
         toolsets: vec!["shell".into()],
+        toolset_env: Default::default(),
         services: vec![],
         limits: ResourceLimits {
             cpus: 1.0,
@@ -1169,5 +1170,88 @@ async fn a_bridge_manifest_is_stored_redacted() -> TestResult<()> {
         matches!(conflict, Err(OpsError::Conflict(_))),
         "a different secret under the same id conflicts: {conflict:?}"
     );
+    Ok(())
+}
+
+/// The declarative per-toolset env (ADR-0020's follow-up) is non-secret
+/// metadata: it persists unredacted in the get-or-create row, the conflict
+/// hash covers it, and the planned container really carries the value —
+/// proven here by a live `printenv` inside the created environment.
+#[tokio::test]
+async fn a_toolset_env_manifest_persists_plainly_and_reaches_the_container() -> TestResult<()> {
+    let mut stack = Stack::boot().await?;
+    let creator = Uuid::now_v7();
+    let env_id = Uuid::now_v7();
+    stack.track(env_id);
+    let mut manifest = manifest("toolset-env-stored");
+    manifest.toolset_env.insert(
+        "shell".to_string(),
+        std::collections::BTreeMap::from([("DEPLOYMENT_ID".to_string(), "dep-test".to_string())]),
+    );
+
+    let created = ops::create_env(
+        &stack.store,
+        &stack.orchestrator,
+        &manifest,
+        creator,
+        Some(env_id),
+    )
+    .await?;
+    assert!(created.was_executed(), "the environment is realized");
+
+    // the value reaches the toolset container's environment
+    let container = stack.orchestrator.primary_container(env_id).await?;
+    let outcome = stack
+        .orchestrator
+        .exec()
+        .run_collect(&container, vec!["printenv".into(), "DEPLOYMENT_ID".into()])
+        .await?;
+    assert_eq!(
+        outcome.exit_code, 0,
+        "printenv finds the variable: {outcome:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stdout).trim(),
+        "dep-test",
+        "the container carries the manifest's value"
+    );
+
+    // the stored manifest keeps the value plainly — non-secret metadata is
+    // never redacted
+    let stored: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT manifest FROM environments WHERE env_id = $1")
+            .bind(env_id)
+            .fetch_optional(stack.store.pool())
+            .await?;
+    let text = stored
+        .map(|(manifest,)| manifest.to_string())
+        .expect("the get-or-create row exists");
+    assert!(
+        text.contains("dep-test"),
+        "the value persists unredacted: {text}"
+    );
+
+    // the conflict hash covers the field: same id, different value conflicts
+    let mut different = manifest.clone();
+    different.toolset_env.insert(
+        "shell".to_string(),
+        std::collections::BTreeMap::from([("DEPLOYMENT_ID".to_string(), "dep-other".to_string())]),
+    );
+    let conflict = ops::create_env(
+        &stack.store,
+        &stack.orchestrator,
+        &different,
+        creator,
+        Some(env_id),
+    )
+    .await;
+    assert!(
+        matches!(conflict, Err(OpsError::Conflict(_))),
+        "a different toolset_env under the same id conflicts: {conflict:?}"
+    );
+
+    ops::destroy(&stack.store, &stack.orchestrator, env_id, None)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }

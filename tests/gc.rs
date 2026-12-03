@@ -47,6 +47,7 @@ fn manifest(name: &str) -> Manifest {
         name: name.into(),
         owner: "gc-tests".into(),
         toolsets: vec!["shell".into()],
+        toolset_env: Default::default(),
         services: vec![],
         limits: ResourceLimits {
             cpus: 1.0,

@@ -28,6 +28,7 @@ fn manifest(name: &str, toolset: &str) -> Manifest {
         name: name.into(),
         owner: "toolset-tests".into(),
         toolsets: vec![toolset.into()],
+        toolset_env: Default::default(),
         services: vec![],
         limits: ResourceLimits {
             cpus: 1.0,

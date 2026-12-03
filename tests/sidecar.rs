@@ -632,6 +632,7 @@ async fn the_sidecar_topology_controls_the_nats_path() -> TestResult<()> {
                 name: "sidecar-spike".into(),
                 owner: "sidecar-tests".into(),
                 toolsets: vec!["python-uv".into()],
+                toolset_env: Default::default(),
                 services: vec![],
                 limits: ResourceLimits {
                     cpus: 1.0,

@@ -44,12 +44,15 @@ const MAX_NAME_LEN: usize = 48;
 /// # Examples
 ///
 /// ```
+/// use std::collections::BTreeMap;
+///
 /// use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
 ///
 /// let manifest = Manifest {
 ///     name: "demo".into(),
 ///     owner: "launcher".into(),
 ///     toolsets: vec!["python-uv".into()],
+///     toolset_env: BTreeMap::new(),
 ///     services: vec![],
 ///     limits: ResourceLimits::default(),
 ///     network: NetworkPolicy::default(),
@@ -68,6 +71,20 @@ pub struct Manifest {
     /// Toolset catalog ids to install, in order; the first one is the primary
     /// container where [`crate::exec`] commands run by default.
     pub toolsets: Vec<String>,
+    /// Declarative per-toolset environment, keyed by toolset id: each entry's
+    /// pairs merge over the catalog entry's own `env` when that toolset's
+    /// container is planned — deterministic (sorted keys), the manifest wins
+    /// a key conflict.
+    ///
+    /// Values MUST be non-secret — a deployment coordinate like
+    /// `DEPLOYMENT_ID`, never a credential: they travel on every face, the
+    /// NATS command face and JetStream included, and persist unredacted in
+    /// the get-or-create row. The platform does not inspect values for
+    /// credentials — the rule binds the caller, not the validator. The
+    /// bridge spec's `env` stays the only secret channel, its HTTP-only
+    /// invariant unchanged.
+    #[serde(default)]
+    pub toolset_env: BTreeMap<String, BTreeMap<String, String>>,
     /// Attached-service catalog ids with their per-environment options.
     #[serde(default)]
     pub services: Vec<ServiceRequest>,
@@ -172,27 +189,36 @@ impl BridgeSpec {
             .into());
         }
         for (key, value) in &self.env {
-            let valid_key = !key.is_empty()
-                && key
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !valid_key {
-                return Err(format!(
-                    "the manifest bridge.env name `{key}` is invalid: expected [A-Za-z_][A-Za-z0-9_]*"
-                )
-                .into());
-            }
-            if value.contains(['\0', '\n', '\r']) {
-                return Err(format!(
-                    "the manifest bridge.env value of `{key}` contains a NUL or a line break, which the engine's KEY=VALUE format cannot carry"
-                )
-                .into());
-            }
+            validate_env_pair("bridge.env", key, value)?;
         }
         Ok(())
     }
+}
+
+/// One `KEY=VALUE` pair check shared by every declarative env map of the
+/// manifest: the name in `[A-Za-z_][A-Za-z0-9_]*`, the value free of what
+/// the engine's `KEY=VALUE` line format cannot carry. `field` names the map
+/// in the error.
+fn validate_env_pair(field: &str, key: &str, value: &str) -> SharedResult<()> {
+    let valid_key = !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_key {
+        return Err(format!(
+            "the manifest {field} name `{key}` is invalid: expected [A-Za-z_][A-Za-z0-9_]*"
+        )
+        .into());
+    }
+    if value.contains(['\0', '\n', '\r']) {
+        return Err(format!(
+            "the manifest {field} value of `{key}` contains a NUL or a line break, which the engine's KEY=VALUE format cannot carry"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// One attached service: the catalog id plus per-environment options.
@@ -291,7 +317,9 @@ impl Manifest {
     /// engine.
     ///
     /// Checked: name syntax and length, non-empty owner, at least one toolset,
-    /// limit bounds, and host syntax of the network policy.
+    /// limit bounds, host syntax of the network policy, and the per-toolset
+    /// environment — every `toolset_env` key must name a declared toolset and
+    /// every pair must survive the engine's `KEY=VALUE` format.
     ///
     /// # Errors
     ///
@@ -309,6 +337,17 @@ impl Manifest {
                 return Err("toolset ids must not be empty".into());
             }
         }
+        for (toolset, env) in &self.toolset_env {
+            if !self.toolsets.iter().any(|declared| declared == toolset) {
+                return Err(format!(
+                    "the manifest toolset_env names `{toolset}`, which the toolsets list does not declare"
+                )
+                .into());
+            }
+            for (key, value) in env {
+                validate_env_pair("toolset_env", key, value)?;
+            }
+        }
         for service in &self.services {
             if service.id.trim().is_empty() {
                 return Err("service ids must not be empty".into());
@@ -324,7 +363,10 @@ impl Manifest {
 
     /// Whether the manifest carries a bridge spec — and is therefore
     /// secret-bearing (ADR-0019): such a manifest is composed through the
-    /// HTTP face only, never published on the NATS command face.
+    /// HTTP face only, never published on the NATS command face. A manifest
+    /// whose only extra is `toolset_env` is not secret-bearing: that field
+    /// is required to be non-secret (see its documentation — the platform
+    /// does not inspect values) and rides every face.
     #[must_use]
     pub fn carries_secrets(&self) -> bool {
         self.bridge.is_some()
@@ -465,6 +507,7 @@ mod tests {
             name: name.into(),
             owner: "launcher".into(),
             toolsets: vec!["python-uv".into()],
+            toolset_env: BTreeMap::new(),
             services: vec![],
             limits: ResourceLimits::default(),
             network: NetworkPolicy::default(),
@@ -493,6 +536,65 @@ mod tests {
             r#"{"name":"demo","owner":"o","toolsets":[],"bogus":1}"#,
         );
         assert!(err.is_err(), "typos must fail, not silently pass");
+    }
+
+    #[test]
+    fn toolset_env_defaults_to_empty_and_parses_when_present() {
+        let parsed: Manifest =
+            serde_json::from_str(r#"{"name":"demo","owner":"o","toolsets":["python-uv"]}"#)
+                .unwrap();
+        assert!(parsed.toolset_env.is_empty());
+        assert!(!parsed.carries_secrets());
+
+        let parsed: Manifest = serde_json::from_str(
+            r#"{"name":"demo","owner":"o","toolsets":["python-uv"],
+                "toolset_env":{"python-uv":{"DEPLOYMENT_ID":"dep-test"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.toolset_env["python-uv"]["DEPLOYMENT_ID"], "dep-test");
+        parsed.validate().unwrap();
+        assert!(
+            !parsed.carries_secrets(),
+            "a toolset_env-only manifest is not secret-bearing"
+        );
+    }
+
+    #[test]
+    fn toolset_env_references_and_pairs_are_validated() {
+        // a key that names no declared toolset never reaches the engine
+        let mut bad = manifest("demo");
+        bad.toolset_env.insert(
+            "node".into(),
+            BTreeMap::from([("K".to_string(), "v".to_string())]),
+        );
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("node"), "the error names the toolset: {err}");
+        assert!(
+            err.contains("toolset_env"),
+            "the error names the field: {err}"
+        );
+
+        // the KEY=VALUE rules are the bridge spec's
+        let mut bad = manifest("demo");
+        bad.toolset_env.insert(
+            "python-uv".into(),
+            BTreeMap::from([("1BAD".to_string(), "v".to_string())]),
+        );
+        assert!(bad.validate().unwrap_err().to_string().contains("1BAD"));
+        let mut bad = manifest("demo");
+        bad.toolset_env.insert(
+            "python-uv".into(),
+            BTreeMap::from([("GOOD_KEY".to_string(), "two\nlines".to_string())]),
+        );
+        assert!(bad.validate().unwrap_err().to_string().contains("GOOD_KEY"));
+
+        // a declared reference with clean pairs passes
+        let mut good = manifest("demo");
+        good.toolset_env.insert(
+            "python-uv".into(),
+            BTreeMap::from([("DEPLOYMENT_ID".to_string(), "dep-test".to_string())]),
+        );
+        good.validate().unwrap();
     }
 
     #[test]
