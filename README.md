@@ -1,3 +1,10 @@
+> **ARCHIVED — development moved to the monorepo.**
+> Canonical development of this crate now lives in
+> [AIOverload-io/aioverload-platform](https://github.com/AIOverload-io/aioverload-platform)
+> at `crates/aioverload-sandbox` (imported with full history; see commit `a818163`).
+> This repository is kept read-only for its history, tags and releases —
+> please do not open issues or PRs here.
+
 # aioverload-sandbox
 
 Agent sandbox for the AiOverload platform: secure, configurable container environments for agents — declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, and the guarded environment API on top of Docker or Podman (bollard).
